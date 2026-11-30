@@ -46,6 +46,7 @@ namespace CriticalCommonLib.MarketBoard
         private readonly string? _cacheStorageLocation;
         private readonly BackgroundTaskQueue _saveQueue;
         private readonly UniversalisAvailability _universalisAvailability;
+        private readonly MarketableItemFilter _marketable;
 
         public int AutomaticSaveTime { get; set; } = 120;
 
@@ -67,6 +68,8 @@ namespace CriticalCommonLib.MarketBoard
             _pluginLog = pluginLog;
             _gameData = gameData;
             _itemSheet = itemSheet;
+            _marketable = new MarketableItemFilter(id =>
+                itemSheet.GetRowOrDefault(id) is { } row ? (row.IsUntradable, row.ItemSearchCategory.RowId) : null);
             _cacheStorageLocation = Path.Join(pluginInterfaceService.ConfigDirectory.FullName, "market_cache.csv");
             var loadTimer = LoadTimer.Start();
             LoadExistingCache();
@@ -318,6 +321,12 @@ namespace CriticalCommonLib.MarketBoard
 
             marketPricing = null;
 
+            // 可交易但不能上市場：不排查價。pricing 維持 null，顯示與改前（永遠排著）相同。
+            if (!_marketable.IsMarketable(itemId))
+            {
+                return MarketCachePricingResult.Untradable;
+            }
+
             //Pricing queued
             if (forceCheck || !_requestedItems.ContainsKey((itemId, worldId)))
             {
@@ -339,6 +348,12 @@ namespace CriticalCommonLib.MarketBoard
             //universalis 認不得這個世界(或還沒登入、worldId 為 0):沒有可查的線上資料來源,
             //直接回報請求不成立。
             if (!_universalisAvailability.IsWorldSupported(worldId))
+            {
+                return false;
+            }
+
+            // 不可交易、不能上市場：universalis 不會有價格，不排也不記成「已請求」。
+            if (!_marketable.IsMarketable(itemId))
             {
                 return false;
             }

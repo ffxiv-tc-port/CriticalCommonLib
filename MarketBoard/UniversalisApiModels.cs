@@ -56,6 +56,12 @@ namespace CriticalCommonLib.MarketBoard
     {
         public uint itemID { get; set; }
         public RecentHistory[]? entries { get; set; }
+
+        /// <summary>
+        /// 同 <see cref="PricingAPIResponse.lastUploadTime"/>。CurrentlyShown 帶 entries=0 時沒有掛單的道具回 0，這裡仍有值。
+        /// 必須可為 null：非 null 的 long 遇到 JSON null 會擲例外，連帶整批價格作廢。
+        /// </summary>
+        public long? lastUploadTime { get; set; }
     }
 
     public class Stacksizehistogram

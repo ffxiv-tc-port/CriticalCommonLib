@@ -203,6 +203,33 @@ public sealed class UploadTimeTracker
 }
 
 /// <summary>
+/// 背景更新比對上傳時間用哪個值。CurrentlyShown 帶 entries=0 時，沒有掛單的道具回 0，
+/// 但同一批成交紀錄回應的 lastUploadTime 仍有值，所以用它補。純函式。
+/// </summary>
+public static class UploadTimeFallback
+{
+    /// <param name="currentlyShown">CurrentlyShown 回應的 lastUploadTime。</param>
+    /// <param name="history">同一件、同一世界成交紀錄回應的 lastUploadTime；請求失敗或缺這件時傳 null。</param>
+    /// <param name="fromHistory">回傳值是否取自成交紀錄。</param>
+    public static long? Resolve(long? currentlyShown, long? history, out bool fromHistory)
+    {
+        fromHistory = false;
+        if (currentlyShown is > 0)
+        {
+            return currentlyShown;
+        }
+
+        if (history is > 0)
+        {
+            fromHistory = true;
+            return history;
+        }
+
+        return currentlyShown;
+    }
+}
+
+/// <summary>
 /// 每個世界的批次上限怎麼縮、怎麼回升。純函式。
 /// 縮：暫時性失敗就減半，下限 <see cref="MinBatchSize"/>。回升：連續成功 <see cref="GrowAfterSuccesses"/> 批就加倍，上限 <see cref="MaxBatchSize"/>。
 /// </summary>

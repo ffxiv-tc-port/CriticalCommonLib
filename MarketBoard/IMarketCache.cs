@@ -31,7 +31,7 @@ namespace CriticalCommonLib.MarketBoard
 
         ConcurrentDictionary<(uint, uint), MarketPricing> CachedPricing { get; }
         /// <summary>
-        ///
+        /// 不可交易或不能上市場的道具一律不排、回 false（list 多載同此）。
         /// </summary>
         /// <param name="itemId"></param>
         /// <param name="worldId"></param>
@@ -44,6 +44,7 @@ namespace CriticalCommonLib.MarketBoard
 
     public enum MarketCachePricingResult
     {
+        /// <summary>不可交易，或可交易但不能上市場；都不會排查價。</summary>
         Untradable,
         Queued,
         AlreadyQueued,

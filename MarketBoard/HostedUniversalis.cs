@@ -26,6 +26,7 @@ public class HostedUniversalis : BackgroundService, IUniversalis
     private readonly IFramework _framework;
     private readonly IHostedUniversalisConfiguration _hostedUniversalisConfiguration;
     private readonly UniversalisAvailability _universalisAvailability;
+    private readonly MarketableItemFilter _marketable;
     private readonly ConcurrentDictionary<uint, byte> _notFoundLoggedWorlds = new();
 
     /// <summary>
@@ -61,6 +62,9 @@ public class HostedUniversalis : BackgroundService, IUniversalis
     private int _tallyUploadChanged;
     private int _tallyUploadMissing;
     private int _tallyUploadNoBaseline;
+
+    /// <summary>上面四項之中，CurrentlyShown 沒給時間、改用成交紀錄回應時間的筆數。同受 <see cref="_successTallyLock"/> 保護。</summary>
+    private int _tallyUploadFromHistory;
 
     /// <summary>介面與背景查到的上傳時間都記；只有背景更新的比對結果進彙總。</summary>
     private readonly UploadTimeTracker _uploadTimes = new();
@@ -177,13 +181,15 @@ public class HostedUniversalis : BackgroundService, IUniversalis
     public int QueuedCount => Volatile.Read(ref _queuedCount);
 
 
-    public HostedUniversalis(ILogger<HostedUniversalis> logger, UniversalisUserAgent userAgent, HttpClient httpClient, BackgroundTaskQueue.Factory taskQueueFactory, ExcelSheet<World> worldSheet, IFramework framework, IHostedUniversalisConfiguration hostedUniversalisConfiguration, UniversalisAvailability universalisAvailability)
+    public HostedUniversalis(ILogger<HostedUniversalis> logger, UniversalisUserAgent userAgent, HttpClient httpClient, BackgroundTaskQueue.Factory taskQueueFactory, ExcelSheet<World> worldSheet, IFramework framework, IHostedUniversalisConfiguration hostedUniversalisConfiguration, UniversalisAvailability universalisAvailability, ExcelSheet<Item> itemSheet)
     {
         _userAgent = userAgent;
         _worldSheet = worldSheet;
         _framework = framework;
         _hostedUniversalisConfiguration = hostedUniversalisConfiguration;
         _universalisAvailability = universalisAvailability;
+        _marketable = new MarketableItemFilter(id =>
+            itemSheet.GetRowOrDefault(id) is { } row ? (row.IsUntradable, row.ItemSearchCategory.RowId) : null);
         Logger = logger;
         HttpClient = httpClient;
         httpClient.DefaultRequestHeaders.Add("User-Agent", $"AllaganTools/{_userAgent.PluginVersion}");
@@ -337,6 +343,12 @@ public class HostedUniversalis : BackgroundService, IUniversalis
             return;
         }
 
+        // 介面按鈕會直接呼叫這裡、不經 MarketCache，所以這層也要擋。
+        if (!_marketable.IsMarketable(itemId))
+        {
+            return;
+        }
+
         if (backgroundRefresh)
         {
             _backgroundKeys[(itemId, worldId)] = default;
@@ -409,17 +421,18 @@ public class HostedUniversalis : BackgroundService, IUniversalis
 
     /// <summary>
     /// 查這一批道具的成交歷史,填進各自的 <c>recentHistory</c>。
+    /// 回傳成交紀錄回應裡各道具的 lastUploadTime（只供上傳時間比對）；請求失敗或取消時回 null。
     ///
     /// ⚠️ 這支不擲例外、也不動世界的可用性判定與重試計數:成交歷史只餵
     ///    「N 日成交數」與「最後成交日期」,拿不到的代價是那兩個值留空,
     ///    價格本身照樣送得出去。把它併進主請求的失敗處理會讓價格一起掉。
     /// </summary>
-    private async Task MergeRecentHistoryAsync(List<PricingAPIResponse> pricings, string itemIdsString,
-        int itemCount, uint worldId, string worldName, CancellationToken token)
+    private async Task<Dictionary<uint, long?>?> MergeRecentHistoryAsync(List<PricingAPIResponse> pricings,
+        string itemIdsString, int itemCount, uint worldId, string worldName, CancellationToken token)
     {
         if (pricings.Count == 0 || token.IsCancellationRequested)
         {
-            return;
+            return null;
         }
 
         // entriesWithin 讓時間窗對上使用者設定的天數,否則這個端點只給大約 7 天,
@@ -435,23 +448,25 @@ public class HostedUniversalis : BackgroundService, IUniversalis
             if (!response.IsSuccessStatusCode)
             {
                 ReportHistoryUnavailable(worldId, worldName, ((int)response.StatusCode).ToString());
-                return;
+                return null;
             }
 
             var value = await response.Content.ReadAsStringAsync(token);
             if (!LooksLikeJson(value))
             {
                 ReportHistoryUnavailable(worldId, worldName, Snippet(value));
-                return;
+                return null;
             }
 
             var byItem = new Dictionary<uint, RecentHistory[]?>();
+            var uploadTimes = new Dictionary<uint, long?>();
             if (itemCount == 1)
             {
                 var single = JsonConvert.DeserializeObject<HistoryAPIResponse>(value);
                 if (single != null)
                 {
                     byItem[single.itemID] = single.entries;
+                    uploadTimes[single.itemID] = single.lastUploadTime;
                 }
             }
             else
@@ -462,6 +477,7 @@ public class HostedUniversalis : BackgroundService, IUniversalis
                     foreach (var entry in multi.items.Values)
                     {
                         byItem[entry.itemID] = entry.entries;
+                        uploadTimes[entry.itemID] = entry.lastUploadTime;
                     }
                 }
             }
@@ -481,6 +497,7 @@ public class HostedUniversalis : BackgroundService, IUniversalis
             }
 
             RecordHistoryOutcome(true);
+            return uploadTimes;
         }
         catch (OperationCanceledException)
         {
@@ -495,6 +512,8 @@ public class HostedUniversalis : BackgroundService, IUniversalis
         {
             ReportHistoryUnavailable(worldId, worldName, ex.Message);
         }
+
+        return null;
     }
 
     private int _historyTruncationLogged;
@@ -823,8 +842,8 @@ public class HostedUniversalis : BackgroundService, IUniversalis
 
             // 成交歷史是第二個請求。拿不到不影響價格,所以刻意放在算 MarketPricing
             // 之前、而且自己吞掉所有失敗。
-            await MergeRecentHistoryAsync(pricings, itemIdsString, itemIdList.Count, worldId, worldName,
-                token);
+            var historyUploadTimes = await MergeRecentHistoryAsync(pricings, itemIdsString, itemIdList.Count,
+                worldId, worldName, token);
 
             foreach (var item in pricings)
             {
@@ -834,7 +853,7 @@ public class HostedUniversalis : BackgroundService, IUniversalis
                     ItemPriceRetrieved?.Invoke(item.itemID, worldId, listing));
             }
 
-            ReportSuccess(worldId, worldName, itemIdList, pricings);
+            ReportSuccess(worldId, worldName, itemIdList, pricings, historyUploadTimes);
             ReleaseQueued(itemIdList.Count);
         }
         catch (OperationCanceledException ex)
@@ -1000,8 +1019,9 @@ public class HostedUniversalis : BackgroundService, IUniversalis
     /// 查價成功。這裡刻意讓「成功」在 log 上也看得見——只有失敗會留下痕跡的話,
     /// 使用者回報「查價壞了」時完全分不出「一直在失敗」與「根本沒送出請求」。
     /// </summary>
+    /// <param name="historyUploadTimes">同一批成交紀錄回應的上傳時間；請求失敗時為 null。</param>
     private void ReportSuccess(uint worldId, string worldName, List<uint> itemIds,
-        List<PricingAPIResponse> pricings)
+        List<PricingAPIResponse> pricings, Dictionary<uint, long?>? historyUploadTimes)
     {
         var count = itemIds.Count;
         LastFailure = null;
@@ -1015,15 +1035,23 @@ public class HostedUniversalis : BackgroundService, IUniversalis
         }
 
         var backgroundItems = 0;
+        var backgroundFromHistory = 0;
         var upload = new int[4];
         foreach (var itemId in itemIds)
         {
-            uploadTimes.TryGetValue(itemId, out var uploadTime);
+            uploadTimes.TryGetValue(itemId, out var shownTime);
+            long? historyTime = null;
+            historyUploadTimes?.TryGetValue(itemId, out historyTime);
+            var uploadTime = UploadTimeFallback.Resolve(shownTime, historyTime, out var fromHistory);
             var outcome = _uploadTimes.Observe(itemId, worldId, uploadTime);
             if (_backgroundKeys.TryRemove((itemId, worldId), out _))
             {
                 backgroundItems++;
                 upload[(int)outcome]++;
+                if (fromHistory)
+                {
+                    backgroundFromHistory++;
+                }
             }
         }
 
@@ -1040,7 +1068,7 @@ public class HostedUniversalis : BackgroundService, IUniversalis
                 worldName, worldId, count, GetBatchSize(worldId));
         }
 
-        TallySuccess(worldName, count, backgroundItems, upload);
+        TallySuccess(worldName, count, backgroundItems, upload, backgroundFromHistory);
     }
 
     private void GrowBatchSizeAfterSuccess(uint worldId, string worldName)
@@ -1073,7 +1101,8 @@ public class HostedUniversalis : BackgroundService, IUniversalis
     }
 
     /// <param name="upload">背景項目的上傳時間比對結果，以 <see cref="UploadTimeTracker.Outcome"/> 為索引。</param>
-    private void TallySuccess(string worldName, int count, int backgroundItems, int[] upload)
+    /// <param name="backgroundFromHistory">背景項目中上傳時間取自成交紀錄的筆數（已含在 <paramref name="upload"/> 裡）。</param>
+    private void TallySuccess(string worldName, int count, int backgroundItems, int[] upload, int backgroundFromHistory)
     {
         var now = Environment.TickCount64;
         string? summary = null;
@@ -1092,6 +1121,7 @@ public class HostedUniversalis : BackgroundService, IUniversalis
             _tallyUploadChanged += upload[(int)UploadTimeTracker.Outcome.Changed];
             _tallyUploadMissing += upload[(int)UploadTimeTracker.Outcome.NoValue];
             _tallyUploadNoBaseline += upload[(int)UploadTimeTracker.Outcome.NoBaseline];
+            _tallyUploadFromHistory += backgroundFromHistory;
             if (backgroundItems == count)
             {
                 _tallyBackgroundBatches++;
@@ -1168,11 +1198,13 @@ public class HostedUniversalis : BackgroundService, IUniversalis
             + $"背景更新的上傳時間 沒變 {_tallyUploadUnchanged}／有變 {_tallyUploadChanged}／沒有值 {_tallyUploadMissing + _tallyUploadNoBaseline}"
             + $"(回應沒有時間 {_tallyUploadMissing}、本次載入首次查到 {_tallyUploadNoBaseline});"
             + $"每批筆數 1-9:{b[0]}、10-24:{b[1]}、25-49:{b[2]}、50:{b[3]};"
-            + $"自上次彙總以來送出請求 {Interlocked.Exchange(ref _requestsSent, 0)} 次(含失敗與成交紀錄)。";
+            + $"自上次彙總以來送出請求 {Interlocked.Exchange(ref _requestsSent, 0)} 次(含失敗與成交紀錄)。"
+            + $"背景更新的上傳時間有 {_tallyUploadFromHistory} 筆從成交紀錄補上(已計入上面的沒變／有變／首次查到)。";
         _successTally.Clear();
         _tallyBackgroundItems = _tallyInterfaceItems = 0;
         _tallyBackgroundBatches = _tallyInterfaceBatches = _tallyMixedBatches = 0;
         _tallyUploadUnchanged = _tallyUploadChanged = _tallyUploadMissing = _tallyUploadNoBaseline = 0;
+        _tallyUploadFromHistory = 0;
         Array.Clear(b);
         return summary;
     }
