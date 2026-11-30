@@ -56,6 +56,15 @@ public class HostedUniversalis : BackgroundService, IUniversalis
     private int _tallyMixedBatches;
     private readonly int[] _tallySizeBuckets = new int[4];
 
+    /// <summary>背景更新的上傳時間比對（沒變／有變／沒有值＝回應沒時間＋本次載入首次查到）。同受 <see cref="_successTallyLock"/> 保護。</summary>
+    private int _tallyUploadUnchanged;
+    private int _tallyUploadChanged;
+    private int _tallyUploadMissing;
+    private int _tallyUploadNoBaseline;
+
+    /// <summary>介面與背景查到的上傳時間都記；只有背景更新的比對結果進彙總。</summary>
+    private readonly UploadTimeTracker _uploadTimes = new();
+
     /// <summary>送出的 HTTP 請求數（含失敗），每次彙總時歸零。</summary>
     private int _requestsSent;
 
@@ -825,7 +834,7 @@ public class HostedUniversalis : BackgroundService, IUniversalis
                     ItemPriceRetrieved?.Invoke(item.itemID, worldId, listing));
             }
 
-            ReportSuccess(worldId, worldName, itemIdList);
+            ReportSuccess(worldId, worldName, itemIdList, pricings);
             ReleaseQueued(itemIdList.Count);
         }
         catch (OperationCanceledException ex)
@@ -991,19 +1000,30 @@ public class HostedUniversalis : BackgroundService, IUniversalis
     /// 查價成功。這裡刻意讓「成功」在 log 上也看得見——只有失敗會留下痕跡的話,
     /// 使用者回報「查價壞了」時完全分不出「一直在失敗」與「根本沒送出請求」。
     /// </summary>
-    private void ReportSuccess(uint worldId, string worldName, List<uint> itemIds)
+    private void ReportSuccess(uint worldId, string worldName, List<uint> itemIds,
+        List<PricingAPIResponse> pricings)
     {
         var count = itemIds.Count;
         LastFailure = null;
         _worldCooldownUntil.TryRemove(worldId, out _);
         GrowBatchSizeAfterSuccess(worldId, worldName);
 
+        var uploadTimes = new Dictionary<uint, long?>(pricings.Count);
+        foreach (var pricing in pricings)
+        {
+            uploadTimes[pricing.itemID] = pricing.lastUploadTime;
+        }
+
         var backgroundItems = 0;
+        var upload = new int[4];
         foreach (var itemId in itemIds)
         {
+            uploadTimes.TryGetValue(itemId, out var uploadTime);
+            var outcome = _uploadTimes.Observe(itemId, worldId, uploadTime);
             if (_backgroundKeys.TryRemove((itemId, worldId), out _))
             {
                 backgroundItems++;
+                upload[(int)outcome]++;
             }
         }
 
@@ -1020,7 +1040,7 @@ public class HostedUniversalis : BackgroundService, IUniversalis
                 worldName, worldId, count, GetBatchSize(worldId));
         }
 
-        TallySuccess(worldName, count, backgroundItems);
+        TallySuccess(worldName, count, backgroundItems, upload);
     }
 
     private void GrowBatchSizeAfterSuccess(uint worldId, string worldName)
@@ -1052,7 +1072,8 @@ public class HostedUniversalis : BackgroundService, IUniversalis
             worldName, UniversalisBatchSizing.GrowAfterSuccesses, current, size);
     }
 
-    private void TallySuccess(string worldName, int count, int backgroundItems)
+    /// <param name="upload">背景項目的上傳時間比對結果，以 <see cref="UploadTimeTracker.Outcome"/> 為索引。</param>
+    private void TallySuccess(string worldName, int count, int backgroundItems, int[] upload)
     {
         var now = Environment.TickCount64;
         string? summary = null;
@@ -1067,6 +1088,10 @@ public class HostedUniversalis : BackgroundService, IUniversalis
             _successTally[worldName] = (tally.Batches + 1, tally.Items + count);
             _tallyBackgroundItems += backgroundItems;
             _tallyInterfaceItems += count - backgroundItems;
+            _tallyUploadUnchanged += upload[(int)UploadTimeTracker.Outcome.Unchanged];
+            _tallyUploadChanged += upload[(int)UploadTimeTracker.Outcome.Changed];
+            _tallyUploadMissing += upload[(int)UploadTimeTracker.Outcome.NoValue];
+            _tallyUploadNoBaseline += upload[(int)UploadTimeTracker.Outcome.NoBaseline];
             if (backgroundItems == count)
             {
                 _tallyBackgroundBatches++;
@@ -1140,11 +1165,14 @@ public class HostedUniversalis : BackgroundService, IUniversalis
             $"universalis 查價成功彙總(約 {minutes} 分鐘內):共 {batches} 批 {items} 筆;{worlds}。"
             + $"來源:背景更新 {_tallyBackgroundItems} 筆、介面 {_tallyInterfaceItems} 筆"
             + $"(批次 背景 {_tallyBackgroundBatches}／介面 {_tallyInterfaceBatches}／混合 {_tallyMixedBatches});"
+            + $"背景更新的上傳時間 沒變 {_tallyUploadUnchanged}／有變 {_tallyUploadChanged}／沒有值 {_tallyUploadMissing + _tallyUploadNoBaseline}"
+            + $"(回應沒有時間 {_tallyUploadMissing}、本次載入首次查到 {_tallyUploadNoBaseline});"
             + $"每批筆數 1-9:{b[0]}、10-24:{b[1]}、25-49:{b[2]}、50:{b[3]};"
             + $"自上次彙總以來送出請求 {Interlocked.Exchange(ref _requestsSent, 0)} 次(含失敗與成交紀錄)。";
         _successTally.Clear();
         _tallyBackgroundItems = _tallyInterfaceItems = 0;
         _tallyBackgroundBatches = _tallyInterfaceBatches = _tallyMixedBatches = 0;
+        _tallyUploadUnchanged = _tallyUploadChanged = _tallyUploadMissing = _tallyUploadNoBaseline = 0;
         Array.Clear(b);
         return summary;
     }

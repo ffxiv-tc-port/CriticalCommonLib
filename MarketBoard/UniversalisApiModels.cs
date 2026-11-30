@@ -28,6 +28,12 @@ namespace CriticalCommonLib.MarketBoard
         public float currentAveragePriceHQ { get; set; }
         public float minPriceNQ { get; set; }
         public float minPriceHQ { get; set; }
+
+        /// <summary>
+        /// 這個世界這件道具最後一次被上傳的時間（Unix 毫秒）；缺漏或 null 時為 null、0 視同沒有值。
+        /// 宣告成可為 null，伺服端回 null 時才不會讓整批解析失敗。
+        /// </summary>
+        public long? lastUploadTime { get; set; }
         public RecentHistory[]? recentHistory;
         public Listing[]? listings;
     }

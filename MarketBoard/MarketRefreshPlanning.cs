@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 
 namespace CriticalCommonLib.MarketBoard;
@@ -161,6 +162,43 @@ public sealed class MarketRefreshPlanner
         {
             _inFlight.Remove(key);
         }
+    }
+}
+
+/// <summary>
+/// 診斷用：記住每個（道具, 世界）上次查到的上傳時間，判斷這次查回來的資料是否和上次相同。
+/// 只存記憶體、不影響查價、快取或重查；執行緒安全。沒有值（缺漏、null、≤0）時不動既有記錄。
+/// </summary>
+public sealed class UploadTimeTracker
+{
+    public enum Outcome
+    {
+        Unchanged,
+        Changed,
+        NoBaseline,
+        NoValue,
+    }
+
+    private readonly ConcurrentDictionary<(uint ItemId, uint WorldId), long> _last = new();
+
+    public int Count => _last.Count;
+
+    public Outcome Observe(uint itemId, uint worldId, long? uploadTime)
+    {
+        if (uploadTime is not > 0)
+        {
+            return Outcome.NoValue;
+        }
+
+        var key = (itemId, worldId);
+        var had = _last.TryGetValue(key, out var previous);
+        _last[key] = uploadTime.Value;
+        if (!had)
+        {
+            return Outcome.NoBaseline;
+        }
+
+        return previous == uploadTime.Value ? Outcome.Unchanged : Outcome.Changed;
     }
 }
 
