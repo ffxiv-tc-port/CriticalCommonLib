@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
@@ -10,6 +11,7 @@ using AllaganLib.Shared.Interfaces;
 using AllaganLib.Shared.Services;
 using CriticalCommonLib.Helpers;
 using CriticalCommonLib.Interfaces;
+using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
 using Lumina.Excel;
 using Lumina.Excel.Sheets;
@@ -71,6 +73,54 @@ public class HostedUniversalis : BackgroundService, IUniversalis
 
     /// <summary>送出的 HTTP 請求數（含失敗），每次彙總時歸零。</summary>
     private int _requestsSent;
+
+    /// <summary>背景更新先問上傳時間的比較基準；存在 <see cref="_baselinePath"/>，載入完成前不先問、也不存檔。</summary>
+    private readonly UploadBaselineStore _baselines = new();
+    private readonly string _baselinePath;
+    private volatile bool _baselinesLoaded;
+    private int _baselineSaving;
+    private long _baselineLastSaveTicks;
+    private int _baselineSaveFailureLogged;
+    private static readonly TimeSpan BaselineSaveInterval = TimeSpan.FromMinutes(2);
+
+    /// <summary>只在查價佇列（並行度 1）上讀寫。</summary>
+    private readonly PrecheckBudget _precheckBudget = new();
+    private int _precheckBudgetLogged;
+
+    /// <summary>一次先問的上限（aggregated 端點一次最多 100 件）。湊不滿 <see cref="MinPrecheckBatch"/> 件的直接完整抓取：先問那一次請求划不來。</summary>
+    private const int PrecheckBatchSize = 100;
+    private const int MinPrecheckBatch = UniversalisBatchSizing.MaxBatchSize;
+    private static readonly TimeSpan PrecheckFailureCooldown = TimeSpan.FromMinutes(30);
+    private readonly ConcurrentDictionary<uint, DateTime> _precheckCooldownUntil = new();
+    private readonly ConcurrentDictionary<uint, byte> _precheckFailureLoggedWorlds = new();
+
+    /// <summary>aggregated 認不得的（道具, 世界）；本場不再先問。</summary>
+    private readonly ConcurrentDictionary<(uint, uint), byte> _precheckUnsupported = new();
+
+    /// <summary>
+    /// 一個世界這一波背景更新的暫存。先問的與不先問的放在一起，最後要完整抓取的合成一組送出：
+    /// 分開送會把同一波拆成更多零頭批次，反而比改前多送請求。
+    /// </summary>
+    private sealed class PrecheckGroup
+    {
+        public DateTime Due;
+
+        /// <summary>要先問的道具（值＝排入時快取那筆的 LastUpdate）。</summary>
+        public readonly Dictionary<uint, DateTime> Candidates = new();
+
+        /// <summary>不先問、直接完整抓取的道具。</summary>
+        public readonly List<uint> Direct = new();
+    }
+
+    /// <summary>受 <see cref="_precheckLock"/> 保護；鎖內不做 I/O、不排工作。</summary>
+    private readonly object _precheckLock = new();
+    private readonly Dictionary<uint, PrecheckGroup> _precheckPending = new();
+    private long _precheckEarliestDueTicks = long.MaxValue;
+    private readonly List<(uint WorldId, PrecheckGroup Group)> _precheckDue = new();
+
+    /// <summary>先問的彙總計數，全部走 Interlocked，彙總時歸零。</summary>
+    private int _pcBatches, _pcItems, _pcUnchanged, _pcChanged, _pcFailed, _pcMissing, _pcWindow;
+    private int _skipNoBaseline, _skipMismatch, _skipStale, _skipWindow, _skipThrottled, _skipSmall;
 
     /// <summary>由背景定時更新排入、還沒查成功的（道具, 世界）。只用於彙總分來源，不影響查價本身。</summary>
     private readonly ConcurrentDictionary<(uint, uint), byte> _backgroundKeys = new();
@@ -181,8 +231,9 @@ public class HostedUniversalis : BackgroundService, IUniversalis
     public int QueuedCount => Volatile.Read(ref _queuedCount);
 
 
-    public HostedUniversalis(ILogger<HostedUniversalis> logger, UniversalisUserAgent userAgent, HttpClient httpClient, BackgroundTaskQueue.Factory taskQueueFactory, ExcelSheet<World> worldSheet, IFramework framework, IHostedUniversalisConfiguration hostedUniversalisConfiguration, UniversalisAvailability universalisAvailability, ExcelSheet<Item> itemSheet)
+    public HostedUniversalis(ILogger<HostedUniversalis> logger, UniversalisUserAgent userAgent, HttpClient httpClient, BackgroundTaskQueue.Factory taskQueueFactory, ExcelSheet<World> worldSheet, IFramework framework, IHostedUniversalisConfiguration hostedUniversalisConfiguration, UniversalisAvailability universalisAvailability, ExcelSheet<Item> itemSheet, IDalamudPluginInterface pluginInterface)
     {
+        _baselinePath = Path.Join(pluginInterface.ConfigDirectory.FullName, "market_upload_baseline.csv");
         _userAgent = userAgent;
         _worldSheet = worldSheet;
         _framework = framework;
@@ -221,6 +272,11 @@ public class HostedUniversalis : BackgroundService, IUniversalis
                 break;
             }
         }
+
+        if (Volatile.Read(ref _precheckEarliestDueTicks) <= DateTime.Now.Ticks)
+        {
+            FlushDuePrechecks();
+        }
     }
 
     // lambda 放在這裡而不是迴圈裡：捕獲迴圈變數時，每一輪開頭就配置閉包物件（沒到期的那幾輪也是）。
@@ -236,6 +292,7 @@ public class HostedUniversalis : BackgroundService, IUniversalis
         Logger.LogTrace("Stopping service {Type} ({This})", GetType().Name, this);
         await base.StopAsync(cancellationToken);
         FlushSuccessTally();
+        await Task.Run(() => SaveBaselines(true));
         Logger.LogTrace("Stopped service {Type} ({This})", GetType().Name, this);
     }
 
@@ -245,6 +302,7 @@ public class HostedUniversalis : BackgroundService, IUniversalis
         // 停用外掛或關閉遊戲時 stoppingToken 被取消是正常收工，刻意吞掉不記成錯誤。
         try
         {
+            await Task.Run(LoadBaselines, stoppingToken);
             await LoadKnownWorldsAsync(stoppingToken);
             await BackgroundProcessing(stoppingToken);
         }
@@ -370,6 +428,460 @@ public class HostedUniversalis : BackgroundService, IUniversalis
     private ConcurrentDictionary<uint, (DateTime,HashSet<uint>)> _queueWorldItemIds = new();
     private readonly ReusableDictionaryEnumerator<uint, (DateTime,HashSet<uint>)> _queueEnumerator = new();
     private int _queuedCount;
+
+    public event ItemPriceConfirmedDelegate? ItemPriceConfirmed;
+
+    public void QueueBackgroundRefresh(uint itemId, uint worldId, DateTime cachedLastUpdate)
+    {
+        if (!_universalisAvailability.IsWorldSupported(worldId) || !_marketable.IsMarketable(itemId))
+        {
+            return;
+        }
+
+        PrecheckSkip skip;
+        if (!_baselinesLoaded || _precheckUnsupported.ContainsKey((itemId, worldId)))
+        {
+            skip = PrecheckSkip.NoBaseline;
+        }
+        else
+        {
+            _baselines.TryGet(itemId, worldId, out var baseline);
+            skip = UploadTimePrecheck.Eligibility(baseline, cachedLastUpdate, DateTime.Now,
+                _hostedUniversalisConfiguration.SaleHistoryLimit);
+        }
+
+        if (skip != PrecheckSkip.None)
+        {
+            CountSkip(skip, 1);
+        }
+
+        PrecheckGroup? ready = null;
+        List<uint>? directBatch = null;
+        lock (_precheckLock)
+        {
+            if (!_precheckPending.TryGetValue(worldId, out var group))
+            {
+                group = new PrecheckGroup { Due = DateTime.Now.AddSeconds(QueueTime) };
+                _precheckPending[worldId] = group;
+                RecomputePrecheckDue();
+            }
+
+            if (skip == PrecheckSkip.None)
+            {
+                group.Candidates[itemId] = cachedLastUpdate;
+                if (group.Candidates.Count >= PrecheckBatchSize)
+                {
+                    _precheckPending.Remove(worldId);
+                    RecomputePrecheckDue();
+                    ready = group;
+                }
+            }
+            else
+            {
+                group.Direct.Add(itemId);
+                if (group.Direct.Count >= MaxBatchSize)
+                {
+                    directBatch = new List<uint>(group.Direct);
+                    group.Direct.Clear();
+                }
+            }
+        }
+
+        if (ready != null)
+        {
+            EnqueuePrecheck(ready, worldId);
+        }
+
+        // 湊滿一整批的直接送：整批不會產生零頭，和改前同樣是一次查價＋一次成交紀錄。
+        if (directBatch != null)
+        {
+            foreach (var id in directBatch)
+            {
+                QueuePriceCheck(id, worldId, true);
+            }
+        }
+    }
+
+    private void CountSkip(PrecheckSkip skip, int count)
+    {
+        switch (skip)
+        {
+            case PrecheckSkip.NoBaseline:
+                Interlocked.Add(ref _skipNoBaseline, count);
+                break;
+            case PrecheckSkip.Mismatch:
+                Interlocked.Add(ref _skipMismatch, count);
+                break;
+            case PrecheckSkip.Stale:
+                Interlocked.Add(ref _skipStale, count);
+                break;
+            case PrecheckSkip.SaleWindow:
+                Interlocked.Add(ref _skipWindow, count);
+                break;
+        }
+    }
+
+    /// <summary>呼叫端持有 <see cref="_precheckLock"/>。</summary>
+    private void RecomputePrecheckDue()
+    {
+        var earliest = long.MaxValue;
+        foreach (var group in _precheckPending.Values)
+        {
+            earliest = Math.Min(earliest, group.Due.Ticks);
+        }
+
+        Volatile.Write(ref _precheckEarliestDueTicks, earliest);
+    }
+
+    /// <summary>框架執行緒。到期的世界：夠 <see cref="MinPrecheckBatch"/> 件就先問，不夠就直接完整抓取。</summary>
+    private void FlushDuePrechecks()
+    {
+        var now = DateTime.Now;
+        _precheckDue.Clear();
+        lock (_precheckLock)
+        {
+            foreach (var (worldId, group) in _precheckPending)
+            {
+                if (group.Due <= now)
+                {
+                    _precheckDue.Add((worldId, group));
+                }
+            }
+
+            foreach (var due in _precheckDue)
+            {
+                _precheckPending.Remove(due.WorldId);
+            }
+
+            RecomputePrecheckDue();
+        }
+
+        foreach (var (worldId, group) in _precheckDue)
+        {
+            if (group.Candidates.Count >= MinPrecheckBatch)
+            {
+                EnqueuePrecheck(group, worldId);
+                continue;
+            }
+
+            Interlocked.Add(ref _skipSmall, group.Candidates.Count);
+            foreach (var itemId in group.Direct)
+            {
+                QueuePriceCheck(itemId, worldId, true);
+            }
+
+            foreach (var itemId in group.Candidates.Keys)
+            {
+                QueuePriceCheck(itemId, worldId, true);
+            }
+        }
+
+        _precheckDue.Clear();
+    }
+
+    private void EnqueuePrecheck(PrecheckGroup group, uint worldId)
+    {
+        Interlocked.Add(ref _queuedCount, group.Candidates.Count + group.Direct.Count);
+        UniversalisQueue.QueueBackgroundWorkItemAsync(token => PrecheckUploadTimesAsync(group, worldId, token));
+    }
+
+    /// <summary>
+    /// 先問一批的上傳時間（一次 aggregated 請求）。沒變的只送 <see cref="ItemPriceConfirmed"/>；其餘連同不先問的合成一組完整抓取。
+    /// 失敗不重試：整組照完整抓取，這個世界冷卻 <see cref="PrecheckFailureCooldown"/>。
+    /// </summary>
+    private async Task PrecheckUploadTimesAsync(PrecheckGroup group, uint worldId, CancellationToken token)
+    {
+        var items = group.Candidates;
+        var total = items.Count + group.Direct.Count;
+        try
+        {
+            if (token.IsCancellationRequested)
+            {
+                return;
+            }
+
+            if (!_precheckBudget.CanAttempt
+                || (_precheckCooldownUntil.TryGetValue(worldId, out var until) && DateTime.Now < until))
+            {
+                Interlocked.Add(ref _skipThrottled, items.Count);
+                ForwardOnFramework(group.Direct.Concat(items.Keys).ToList(), worldId, null);
+                return;
+            }
+
+            var (times, unsupported, failure) = await QueryAggregatedAsync(items.Keys, worldId, token);
+            if (token.IsCancellationRequested)
+            {
+                return;
+            }
+
+            Interlocked.Increment(ref _pcBatches);
+            Interlocked.Add(ref _pcItems, items.Count);
+            if (times == null)
+            {
+                _precheckBudget.RecordFailure();
+                _precheckCooldownUntil[worldId] = DateTime.Now + PrecheckFailureCooldown;
+                Interlocked.Add(ref _pcFailed, items.Count);
+                if (unsupported != null)
+                {
+                    foreach (var itemId in unsupported)
+                    {
+                        _precheckUnsupported[(itemId, worldId)] = default;
+                    }
+                }
+
+                if (_precheckFailureLoggedWorlds.TryAdd(worldId, default))
+                {
+                    Logger.LogInformation(
+                        "universalis 先問上傳時間失敗(世界 id {WorldId},{Reason}),這批 {Count} 件照舊完整抓取;這個世界 {Minutes} 分鐘內不再先問。每個世界只提醒一次。",
+                        worldId, failure, items.Count, (int)PrecheckFailureCooldown.TotalMinutes);
+                }
+
+                ForwardOnFramework(group.Direct.Concat(items.Keys).ToList(), worldId, null);
+                LogBudgetExhaustedOnce();
+                return;
+            }
+
+            var now = DateTime.Now;
+            var confirmed = new List<(uint ItemId, DateTime Expected, int SaleCount)>();
+            var refetch = new List<uint>(group.Direct);
+            foreach (var (itemId, cachedLastUpdate) in items)
+            {
+                if (unsupported != null && unsupported.Contains(itemId))
+                {
+                    _precheckUnsupported[(itemId, worldId)] = default;
+                }
+
+                if (!_baselines.TryGet(itemId, worldId, out var baseline) || baseline == null)
+                {
+                    Interlocked.Increment(ref _pcMissing);
+                    refetch.Add(itemId);
+                    continue;
+                }
+
+                times.TryGetValue(itemId, out var aggregatedTime);
+                switch (UploadTimePrecheck.Decide(baseline, aggregatedTime, now, out var saleCount))
+                {
+                    case PrecheckOutcome.Unchanged:
+                        _baselines.Set(itemId, worldId, baseline.WithStamp(now));
+                        confirmed.Add((itemId, cachedLastUpdate, saleCount));
+                        break;
+                    case PrecheckOutcome.Changed:
+                        Interlocked.Increment(ref _pcChanged);
+                        refetch.Add(itemId);
+                        break;
+                    case PrecheckOutcome.MissingTime:
+                        Interlocked.Increment(ref _pcMissing);
+                        refetch.Add(itemId);
+                        break;
+                    default:
+                        Interlocked.Increment(ref _pcWindow);
+                        refetch.Add(itemId);
+                        break;
+                }
+            }
+
+            Interlocked.Add(ref _pcUnchanged, confirmed.Count);
+            _precheckBudget.RecordResult(total, refetch.Count, MaxBatchSize);
+            ForwardOnFramework(refetch, worldId, confirmed.Count == 0 ? null : (confirmed, now));
+            LogBudgetExhaustedOnce();
+            SaveBaselines(false);
+            TallyPrecheck();
+        }
+        finally
+        {
+            ReleaseQueued(total);
+        }
+    }
+
+    /// <summary>確認與重排都回框架執行緒做：<see cref="QueuePriceCheck(uint, uint, bool)"/> 的佇列與 FrameworkOnUpdate 同執行緒才不會搶。</summary>
+    private void ForwardOnFramework(List<uint> refetch, uint worldId,
+        (List<(uint ItemId, DateTime Expected, int SaleCount)> Items, DateTime Now)? confirmed)
+    {
+        _ = _framework.RunOnFrameworkThread(() =>
+        {
+            if (confirmed is { } c)
+            {
+                foreach (var (itemId, expected, saleCount) in c.Items)
+                {
+                    ItemPriceConfirmed?.Invoke(itemId, worldId, expected, c.Now, saleCount);
+                }
+            }
+
+            foreach (var itemId in refetch)
+            {
+                QueuePriceCheck(itemId, worldId, true);
+            }
+        });
+    }
+
+    private void LogBudgetExhaustedOnce()
+    {
+        if (!_precheckBudget.CanAttempt && Interlocked.Exchange(ref _precheckBudgetLogged, 1) == 0)
+        {
+            Logger.LogInformation(
+                "universalis 先問上傳時間省下的請求不夠抵銷它自己的成本(額度 {Credit:0.0}),本次載入之後背景更新改回每次完整抓取,不會比改前多送請求。",
+                _precheckBudget.Credit);
+        }
+    }
+
+    /// <summary>
+    /// 一次 aggregated 請求。回傳各道具這個世界的上傳時間（沒列＝null）與對方認不得的道具；
+    /// 失敗時 Times 為 null、Failure 為原因；取消時三者皆 null。
+    /// </summary>
+    private async Task<(Dictionary<uint, long?>? Times, HashSet<uint>? Unsupported, string? Failure)> QueryAggregatedAsync(
+        IEnumerable<uint> itemIds, uint worldId, CancellationToken token)
+    {
+        var ids = itemIds.ToList();
+        var url = $"https://universalis.app/api/v2/aggregated/{worldId}/{string.Join(",", ids)}";
+        try
+        {
+            Interlocked.Increment(ref _requestsSent);
+            using var response = await HttpClient.GetAsync(url, token);
+            if (response.StatusCode == HttpStatusCode.BadRequest)
+            {
+                // 全部認不得時對方回 400；當成這批都不支援，本場不再先問它們。
+                return (null, new HashSet<uint>(ids), "HTTP 400");
+            }
+
+            if (!response.IsSuccessStatusCode)
+            {
+                return (null, null, $"HTTP {(int)response.StatusCode}");
+            }
+
+            var value = await response.Content.ReadAsStringAsync(token);
+            if (!LooksLikeJson(value))
+            {
+                return (null, null, Snippet(value));
+            }
+
+            var parsed = JsonConvert.DeserializeObject<AggregatedUploadTimesResponse>(value);
+            if (parsed?.results == null)
+            {
+                return (null, null, "回應沒有 results");
+            }
+
+            var times = new Dictionary<uint, long?>(parsed.results.Count);
+            foreach (var result in parsed.results)
+            {
+                if (result == null)
+                {
+                    continue;
+                }
+
+                long? time = null;
+                if (result.worldUploadTimes != null)
+                {
+                    foreach (var upload in result.worldUploadTimes)
+                    {
+                        if (upload != null && upload.worldId == worldId)
+                        {
+                            time = upload.timestamp;
+                            break;
+                        }
+                    }
+                }
+
+                times[result.itemId] = time;
+            }
+
+            return (times, parsed.failedItems is { Count: > 0 } failed ? new HashSet<uint>(failed) : null, null);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            return (null, null, null);
+        }
+        catch (OperationCanceledException)
+        {
+            return (null, null, "連線逾時");
+        }
+        catch (Exception ex)
+        {
+            return (null, null, ex.GetType().Name + ": " + ex.Message);
+        }
+    }
+
+    /// <summary>完整抓取成功後更新基準；建不出基準（沒有上傳時間、成交紀錄失敗或截斷）就移除，下次照完整抓取。</summary>
+    private void RecordBaseline(PricingAPIResponse item, uint worldId, Dictionary<uint, long?>? historyUploadTimes,
+        DateTime fetchedAt, int windowDays)
+    {
+        long? historyTime = null;
+        historyUploadTimes?.TryGetValue(item.itemID, out historyTime);
+        var uploadTime = UploadTimeFallback.Resolve(item.lastUploadTime, historyTime, out _);
+        var baseline = UploadBaseline.FromFetch(uploadTime, item.recentHistory, historyUploadTimes != null,
+            item.recentHistory is { Length: >= HistoryEntriesToReturn }, fetchedAt, windowDays);
+        if (baseline == null)
+        {
+            _baselines.Remove(item.itemID, worldId);
+        }
+        else
+        {
+            _baselines.Set(item.itemID, worldId, baseline);
+        }
+    }
+
+    private void LoadBaselines()
+    {
+        try
+        {
+            var status = _baselines.Load(_baselinePath, DateTime.Now, out var loaded, out var stale, out var error);
+            switch (status)
+            {
+                case UploadBaselineStore.LoadStatus.Missing:
+                    Logger.LogInformation("universalis 上傳時間基準:沒有基準檔,從空白開始(背景更新先照舊完整抓取,抓過的會記下來)。");
+                    break;
+                case UploadBaselineStore.LoadStatus.Loaded:
+                    Logger.LogInformation("universalis 上傳時間基準從檔案載入 {Loaded} 筆({Stale} 筆過舊捨棄)。", loaded, stale);
+                    break;
+                default:
+                    Logger.LogWarning(
+                        "universalis 上傳時間基準檔讀不了,已改名成 .bad、從空白開始(背景更新先照舊完整抓取):{Error}",
+                        error?.Message);
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "universalis 上傳時間基準載入時發生例外,從空白開始。");
+        }
+        finally
+        {
+            _baselinesLoaded = true;
+        }
+    }
+
+    /// <summary>不在框架執行緒呼叫。非強制時最多每 <see cref="BaselineSaveInterval"/> 寫一次；載入完成前不寫（免得蓋掉檔案）。</summary>
+    private void SaveBaselines(bool force)
+    {
+        if (!_baselinesLoaded)
+        {
+            return;
+        }
+
+        var now = Environment.TickCount64;
+        if (!force && now - Interlocked.Read(ref _baselineLastSaveTicks) < (long)BaselineSaveInterval.TotalMilliseconds)
+        {
+            return;
+        }
+
+        if (Interlocked.Exchange(ref _baselineSaving, 1) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            Interlocked.Exchange(ref _baselineLastSaveTicks, now);
+            var error = _baselines.SaveIfDirty(_baselinePath);
+            if (error != null && Interlocked.Exchange(ref _baselineSaveFailureLogged, 1) == 0)
+            {
+                Logger.LogWarning("universalis 上傳時間基準存檔失敗,下次再試(只提醒一次):{Error}", error.Message);
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref _baselineSaving, 0);
+        }
+    }
 
     private void ReleaseQueued(int count)
     {
@@ -845,16 +1357,19 @@ public class HostedUniversalis : BackgroundService, IUniversalis
             var historyUploadTimes = await MergeRecentHistoryAsync(pricings, itemIdsString, itemIdList.Count,
                 worldId, worldName, token);
 
+            var fetchedAt = DateTime.Now;
+            var windowDays = _hostedUniversalisConfiguration.SaleHistoryLimit;
             foreach (var item in pricings)
             {
-                var listing = MarketPricing.FromApi(item, worldId,
-                    _hostedUniversalisConfiguration.SaleHistoryLimit);
+                var listing = MarketPricing.FromApi(item, worldId, windowDays, fetchedAt);
+                RecordBaseline(item, worldId, historyUploadTimes, fetchedAt, windowDays);
                 _ = _framework.RunOnFrameworkThread(() =>
                     ItemPriceRetrieved?.Invoke(item.itemID, worldId, listing));
             }
 
             ReportSuccess(worldId, worldName, itemIdList, pricings, historyUploadTimes);
             ReleaseQueued(itemIdList.Count);
+            SaveBaselines(false);
         }
         catch (OperationCanceledException ex)
         {
@@ -1105,14 +1620,10 @@ public class HostedUniversalis : BackgroundService, IUniversalis
     private void TallySuccess(string worldName, int count, int backgroundItems, int[] upload, int backgroundFromHistory)
     {
         var now = Environment.TickCount64;
-        string? summary = null;
+        (string Main, string? Precheck)? summary = null;
         lock (_successTallyLock)
         {
-            if (_successTally.Count == 0)
-            {
-                _successTallyStartTicks = now;
-            }
-
+            StartTallyWindow(now);
             _successTally.TryGetValue(worldName, out var tally);
             _successTally[worldName] = (tally.Batches + 1, tally.Items + count);
             _tallyBackgroundItems += backgroundItems;
@@ -1142,9 +1653,49 @@ public class HostedUniversalis : BackgroundService, IUniversalis
             }
         }
 
-        if (summary != null)
+        WriteSummary(summary);
+    }
+
+    /// <summary>先問一批之後呼叫：只有先問、沒有完整抓取的時段也要照樣每 <see cref="SuccessSummaryInterval"/> 出彙總。</summary>
+    private void TallyPrecheck()
+    {
+        var now = Environment.TickCount64;
+        (string Main, string? Precheck)? summary = null;
+        lock (_successTallyLock)
         {
-            Logger.LogInformation("{Summary}", summary);
+            StartTallyWindow(now);
+            if (now - _successTallyStartTicks >= (long)SuccessSummaryInterval.TotalMilliseconds)
+            {
+                summary = TakeSuccessSummary(now);
+            }
+        }
+
+        WriteSummary(summary);
+    }
+
+    /// <summary>呼叫端持有 <see cref="_successTallyLock"/>。</summary>
+    private void StartTallyWindow(long now)
+    {
+        if (!_tallyWindowOpen)
+        {
+            _tallyWindowOpen = true;
+            _successTallyStartTicks = now;
+        }
+    }
+
+    private bool _tallyWindowOpen;
+
+    private void WriteSummary((string Main, string? Precheck)? summary)
+    {
+        if (summary is not { } s)
+        {
+            return;
+        }
+
+        Logger.LogInformation("{Summary}", s.Main);
+        if (s.Precheck != null)
+        {
+            Logger.LogInformation("{Summary}", s.Precheck);
         }
     }
 
@@ -1166,29 +1717,33 @@ public class HostedUniversalis : BackgroundService, IUniversalis
 
     private void FlushSuccessTally()
     {
-        string? summary;
+        (string Main, string? Precheck)? summary;
         lock (_successTallyLock)
         {
             summary = TakeSuccessSummary(Environment.TickCount64);
         }
 
-        if (summary != null)
-        {
-            Logger.LogInformation("{Summary}", summary);
-        }
+        WriteSummary(summary);
     }
 
-    /// <summary>呼叫端持有 <see cref="_successTallyLock"/>。沒有累計時回 null。</summary>
-    private string? TakeSuccessSummary(long now)
+    /// <summary>
+    /// 呼叫端持有 <see cref="_successTallyLock"/>。沒有累計時回 null。
+    /// 第二行是背景更新先問上傳時間的去向；這段時間沒有先問也沒有跳過時為 null。
+    /// </summary>
+    private (string Main, string? Precheck)? TakeSuccessSummary(long now)
     {
-        if (_successTally.Count == 0)
+        var precheck = TakePrecheckSummary();
+        if (_successTally.Count == 0 && precheck == null)
         {
             return null;
         }
 
+        _tallyWindowOpen = false;
         var batches = _successTally.Values.Sum(t => t.Batches);
         var items = _successTally.Values.Sum(t => t.Items);
-        var worlds = string.Join("、", _successTally.Select(kv => $"「{kv.Key}」{kv.Value.Batches} 批 {kv.Value.Items} 筆"));
+        var worlds = _successTally.Count == 0
+            ? "沒有完整抓取"
+            : string.Join("、", _successTally.Select(kv => $"「{kv.Key}」{kv.Value.Batches} 批 {kv.Value.Items} 筆"));
         var minutes = Math.Max(1, (int)Math.Round((now - _successTallyStartTicks) / 60000.0));
         var b = _tallySizeBuckets;
         var summary =
@@ -1206,7 +1761,36 @@ public class HostedUniversalis : BackgroundService, IUniversalis
         _tallyUploadUnchanged = _tallyUploadChanged = _tallyUploadMissing = _tallyUploadNoBaseline = 0;
         _tallyUploadFromHistory = 0;
         Array.Clear(b);
-        return summary;
+        return (summary, precheck);
+    }
+
+    private string? TakePrecheckSummary()
+    {
+        var batches = Interlocked.Exchange(ref _pcBatches, 0);
+        var items = Interlocked.Exchange(ref _pcItems, 0);
+        var unchanged = Interlocked.Exchange(ref _pcUnchanged, 0);
+        var changed = Interlocked.Exchange(ref _pcChanged, 0);
+        var failed = Interlocked.Exchange(ref _pcFailed, 0);
+        var missing = Interlocked.Exchange(ref _pcMissing, 0);
+        var window = Interlocked.Exchange(ref _pcWindow, 0);
+        var noBaseline = Interlocked.Exchange(ref _skipNoBaseline, 0);
+        var mismatch = Interlocked.Exchange(ref _skipMismatch, 0);
+        var stale = Interlocked.Exchange(ref _skipStale, 0);
+        var skipWindow = Interlocked.Exchange(ref _skipWindow, 0);
+        var throttled = Interlocked.Exchange(ref _skipThrottled, 0);
+        var small = Interlocked.Exchange(ref _skipSmall, 0);
+        var skipped = noBaseline + mismatch + stale + skipWindow + throttled + small;
+        if (batches == 0 && skipped == 0)
+        {
+            return null;
+        }
+
+        return $"universalis 背景更新先問上傳時間(同一段時間;請求已計入上一行):先問 {batches} 批 {items} 件,"
+               + $"沒變略過 {unchanged} 件、有變完整抓取 {changed} 件、退回完整抓取 {failed + missing + window} 件"
+               + $"(先問失敗 {failed}、回應沒有時間 {missing}、成交紀錄窗算不出 {window});"
+               + $"沒先問直接完整抓取 {skipped} 件(沒有基準 {noBaseline}、基準與快取不符 {mismatch}、基準過舊 {stale}、"
+               + $"成交紀錄窗算不出 {skipWindow}、冷卻或額度不足 {throttled}、湊不滿 {MinPrecheckBatch} 件 {small});"
+               + $"基準 {_baselines.Count} 筆、額度 {_precheckBudget.Credit:0.0}。";
     }
 
     protected virtual void Dispose(bool disposing)

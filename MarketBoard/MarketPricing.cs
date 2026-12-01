@@ -103,9 +103,25 @@ public class MarketPricing  : ICsv, Helpers.ICsvFields
     {
     }
 
+    /// <summary>上傳時間沒變時沿用這筆，只換 LastUpdate 與重算後的成交數；其餘欄位（含陣列）共用。</summary>
+    public MarketPricing WithConfirmation(DateTime lastUpdate, int saleCount)
+    {
+        var copy = (MarketPricing)MemberwiseClone();
+        copy.LastUpdate = lastUpdate;
+        copy.SevenDaySellCount = saleCount;
+        return copy;
+    }
+
     public static MarketPricing FromApi(PricingAPIResponse apiResponse, uint worldId, int saleHistoryLimit)
     {
+        return FromApi(apiResponse, worldId, saleHistoryLimit, DateTime.Now);
+    }
+
+    /// <param name="now">成交數時間窗的基準，同時是 <see cref="LastUpdate"/>。</param>
+    public static MarketPricing FromApi(PricingAPIResponse apiResponse, uint worldId, int saleHistoryLimit, DateTime now)
+    {
         MarketPricing response = new MarketPricing();
+        response.LastUpdate = now;
         // 🔴 averagePrice* 是成交歷史算的,查不到歷史時對方回 0。
         //    把「不知道」寫成 0 會在畫面上被讀成「均價 0 gil」,所以退回
         //    currentAveragePrice*(掛售算的,不依賴成交歷史)。
@@ -171,7 +187,7 @@ public class MarketPricing  : ICsv, Helpers.ICsvFields
                     latestDate = dateTime;
                 }
 
-                if (dateTime >= DateTime.Now.AddDays(-saleHistoryLimit))
+                if (SaleWindow.Contains(history.timestamp, now, saleHistoryLimit))
                 {
                     sevenDaySales++;
                 }

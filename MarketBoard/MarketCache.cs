@@ -75,6 +75,7 @@ namespace CriticalCommonLib.MarketBoard
             LoadExistingCache();
             LoadDiag.Record("市場價格快取", loadTimer);
             _universalis.ItemPriceRetrieved += UniversalisOnItemPriceRetrieved;
+            _universalis.ItemPriceConfirmed += UniversalisOnItemPriceConfirmed;
         }
 
         private bool _disposed;
@@ -121,6 +122,7 @@ namespace CriticalCommonLib.MarketBoard
             if(!_disposed && disposing)
             {
                 _universalis.ItemPriceRetrieved -= UniversalisOnItemPriceRetrieved;
+                _universalis.ItemPriceConfirmed -= UniversalisOnItemPriceConfirmed;
             }
             _disposed = true;
         }
@@ -138,6 +140,18 @@ namespace CriticalCommonLib.MarketBoard
         private void UniversalisOnItemPriceRetrieved(uint itemId, uint worldId, MarketPricing marketPricing)
         {
             UpdateEntry(itemId, worldId, marketPricing);
+        }
+
+        // 快取那筆在等待期間被別的查價換掉（LastUpdate 不同）就不動它：那筆已經是新的。
+        private void UniversalisOnItemPriceConfirmed(uint itemId, uint worldId, DateTime expectedLastUpdate, DateTime newLastUpdate, int saleCount)
+        {
+            if (_marketBoardCache.TryGetValue((itemId, worldId), out var current) && current.LastUpdate == expectedLastUpdate)
+            {
+                UpdateEntry(itemId, worldId, current.WithConfirmation(newLastUpdate, saleCount));
+                return;
+            }
+
+            _requestedItems.TryRemove((itemId, worldId), out _);
         }
 
         public void LoadExistingCache()
@@ -331,7 +345,15 @@ namespace CriticalCommonLib.MarketBoard
             if (forceCheck || !_requestedItems.ContainsKey((itemId, worldId)))
             {
                 _requestedItems.TryAdd((itemId, worldId), default);
-                _universalis.QueuePriceCheck(itemId, worldId, backgroundRefresh);
+                if (backgroundRefresh && !forceCheck && _marketBoardCache.TryGetValue((itemId, worldId), out var cached))
+                {
+                    _universalis.QueueBackgroundRefresh(itemId, worldId, cached.LastUpdate);
+                }
+                else
+                {
+                    _universalis.QueuePriceCheck(itemId, worldId, backgroundRefresh);
+                }
+
                 return MarketCachePricingResult.Queued;
             }
 

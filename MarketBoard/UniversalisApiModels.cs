@@ -64,6 +64,32 @@ namespace CriticalCommonLib.MarketBoard
         public long? lastUploadTime { get; set; }
     }
 
+    /// <summary>
+    /// <c>/api/v2/aggregated/{世界}/{ids}</c> 只取上傳時間用的欄位（其餘欄位忽略）。
+    /// 認不得的道具列在 <see cref="failedItems"/>、不在 <see cref="results"/>；全部認不得時對方回 400。
+    /// </summary>
+    public class AggregatedUploadTimesResponse
+    {
+        public List<AggregatedUploadTimesResult>? results { get; set; }
+        public List<uint>? failedItems { get; set; }
+    }
+
+    public class AggregatedUploadTimesResult
+    {
+        public uint itemId { get; set; }
+
+        /// <summary>只列有上傳紀錄的世界；可能是 null。</summary>
+        public List<AggregatedWorldUploadTime>? worldUploadTimes { get; set; }
+    }
+
+    public class AggregatedWorldUploadTime
+    {
+        public uint worldId { get; set; }
+
+        /// <summary>Unix 毫秒。可為 null：非 null 的 long 遇到 JSON null 會擲例外、整批作廢。</summary>
+        public long? timestamp { get; set; }
+    }
+
     public class Stacksizehistogram
     {
         public int _1 { get; set; }
