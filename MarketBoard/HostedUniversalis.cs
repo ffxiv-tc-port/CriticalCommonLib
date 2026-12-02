@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -94,8 +95,7 @@ public class HostedUniversalis : BackgroundService, IUniversalis
     private readonly ConcurrentDictionary<uint, DateTime> _precheckCooldownUntil = new();
     private readonly ConcurrentDictionary<uint, byte> _precheckFailureLoggedWorlds = new();
 
-    /// <summary>aggregated 認不得的（道具, 世界）；本場不再先問。</summary>
-    private readonly ConcurrentDictionary<(uint, uint), byte> _precheckUnsupported = new();
+    private readonly PrecheckExclusions _precheckExcluded = new();
 
     /// <summary>
     /// 一個世界這一波背景更新的暫存。先問的與不先問的放在一起，最後要完整抓取的合成一組送出：
@@ -120,7 +120,10 @@ public class HostedUniversalis : BackgroundService, IUniversalis
 
     /// <summary>先問的彙總計數，全部走 Interlocked，彙總時歸零。</summary>
     private int _pcBatches, _pcItems, _pcUnchanged, _pcChanged, _pcFailed, _pcMissing, _pcWindow;
-    private int _skipNoBaseline, _skipMismatch, _skipStale, _skipWindow, _skipThrottled, _skipSmall;
+    private int _skipNoBaseline, _skipMismatch, _skipStale, _skipWindow, _skipThrottled, _skipSmall, _skipNoTime;
+
+    /// <summary>先問回應沒有時間的件數依世界名稱分；彙總時取走。</summary>
+    private readonly ConcurrentDictionary<string, int> _pcMissingByWorld = new();
 
     /// <summary>由背景定時更新排入、還沒查成功的（道具, 世界）。只用於彙總分來源，不影響查價本身。</summary>
     private readonly ConcurrentDictionary<(uint, uint), byte> _backgroundKeys = new();
@@ -439,9 +442,13 @@ public class HostedUniversalis : BackgroundService, IUniversalis
         }
 
         PrecheckSkip skip;
-        if (!_baselinesLoaded || _precheckUnsupported.ContainsKey((itemId, worldId)))
+        if (!_baselinesLoaded)
         {
             skip = PrecheckSkip.NoBaseline;
+        }
+        else if (_precheckExcluded.TryGet(itemId, worldId, out var excluded))
+        {
+            skip = excluded;
         }
         else
         {
@@ -517,6 +524,9 @@ public class HostedUniversalis : BackgroundService, IUniversalis
                 break;
             case PrecheckSkip.SaleWindow:
                 Interlocked.Add(ref _skipWindow, count);
+                break;
+            case PrecheckSkip.NoTime:
+                Interlocked.Add(ref _skipNoTime, count);
                 break;
         }
     }
@@ -625,7 +635,7 @@ public class HostedUniversalis : BackgroundService, IUniversalis
                 {
                     foreach (var itemId in unsupported)
                     {
-                        _precheckUnsupported[(itemId, worldId)] = default;
+                        _precheckExcluded.MarkUnsupported(itemId, worldId);
                     }
                 }
 
@@ -644,11 +654,12 @@ public class HostedUniversalis : BackgroundService, IUniversalis
             var now = DateTime.Now;
             var confirmed = new List<(uint ItemId, DateTime Expected, int SaleCount)>();
             var refetch = new List<uint>(group.Direct);
+            var noTime = 0;
             foreach (var (itemId, cachedLastUpdate) in items)
             {
                 if (unsupported != null && unsupported.Contains(itemId))
                 {
-                    _precheckUnsupported[(itemId, worldId)] = default;
+                    _precheckExcluded.MarkUnsupported(itemId, worldId);
                 }
 
                 if (!_baselines.TryGet(itemId, worldId, out var baseline) || baseline == null)
@@ -670,7 +681,10 @@ public class HostedUniversalis : BackgroundService, IUniversalis
                         refetch.Add(itemId);
                         break;
                     case PrecheckOutcome.MissingTime:
+                        // 同一件沒有時間通常下一輪也沒有；不排除的話每輪都重花先問的請求。
                         Interlocked.Increment(ref _pcMissing);
+                        _precheckExcluded.MarkNoTime(itemId, worldId);
+                        noTime++;
                         refetch.Add(itemId);
                         break;
                     default:
@@ -681,7 +695,12 @@ public class HostedUniversalis : BackgroundService, IUniversalis
             }
 
             Interlocked.Add(ref _pcUnchanged, confirmed.Count);
-            _precheckBudget.RecordResult(total, refetch.Count, MaxBatchSize);
+            if (noTime > 0)
+            {
+                _pcMissingByWorld.AddOrUpdate(WorldLabel(worldId), noTime, (_, n) => n + noTime);
+            }
+
+            _precheckBudget.RecordResult(total, refetch.Count, MaxBatchSize, items.Count, noTime);
             ForwardOnFramework(refetch, worldId, confirmed.Count == 0 ? null : (confirmed, now));
             LogBudgetExhaustedOnce();
             SaveBaselines(false);
@@ -712,6 +731,25 @@ public class HostedUniversalis : BackgroundService, IUniversalis
                 QueuePriceCheck(itemId, worldId, true);
             }
         });
+    }
+
+    /// <summary>只在查價佇列上呼叫（<see cref="_worldNames"/> 不是執行緒安全的）。查不到名稱時回世界 id。</summary>
+    private string WorldLabel(uint worldId)
+    {
+        if (_worldNames.TryGetValue(worldId, out var name))
+        {
+            return name;
+        }
+
+        var world = _worldSheet.GetRowOrDefault(worldId);
+        if (world == null)
+        {
+            return worldId.ToString(CultureInfo.InvariantCulture);
+        }
+
+        name = world.Value.Name.ExtractText();
+        _worldNames[worldId] = name;
+        return name;
     }
 
     private void LogBudgetExhaustedOnce()
@@ -1779,7 +1817,9 @@ public class HostedUniversalis : BackgroundService, IUniversalis
         var skipWindow = Interlocked.Exchange(ref _skipWindow, 0);
         var throttled = Interlocked.Exchange(ref _skipThrottled, 0);
         var small = Interlocked.Exchange(ref _skipSmall, 0);
-        var skipped = noBaseline + mismatch + stale + skipWindow + throttled + small;
+        var noTime = Interlocked.Exchange(ref _skipNoTime, 0);
+        var skipped = noBaseline + mismatch + stale + skipWindow + throttled + small + noTime;
+        var missingByWorld = TakeMissingByWorld();
         if (batches == 0 && skipped == 0)
         {
             return null;
@@ -1787,10 +1827,32 @@ public class HostedUniversalis : BackgroundService, IUniversalis
 
         return $"universalis 背景更新先問上傳時間(同一段時間;請求已計入上一行):先問 {batches} 批 {items} 件,"
                + $"沒變略過 {unchanged} 件、有變完整抓取 {changed} 件、退回完整抓取 {failed + missing + window} 件"
-               + $"(先問失敗 {failed}、回應沒有時間 {missing}、成交紀錄窗算不出 {window});"
+               + $"(先問失敗 {failed}、回應沒有時間 {missing}{missingByWorld}、成交紀錄窗算不出 {window});"
                + $"沒先問直接完整抓取 {skipped} 件(沒有基準 {noBaseline}、基準與快取不符 {mismatch}、基準過舊 {stale}、"
-               + $"成交紀錄窗算不出 {skipWindow}、冷卻或額度不足 {throttled}、湊不滿 {MinPrecheckBatch} 件 {small});"
-               + $"基準 {_baselines.Count} 筆、額度 {_precheckBudget.Credit:0.0}。";
+               + $"成交紀錄窗算不出 {skipWindow}、冷卻或額度不足 {throttled}、湊不滿 {MinPrecheckBatch} 件 {small}、"
+               + $"本場先問過回應沒有時間 {noTime});"
+               + $"基準 {_baselines.Count} 筆、本場不再先問 {_precheckExcluded.Count} 件、額度 {_precheckBudget.Credit:0.0}"
+               + $"(回應沒有時間的先問成本還可免記 {_precheckBudget.FreeLearningLeft:0.0} 次)。";
+    }
+
+    /// <summary>取走 <see cref="_pcMissingByWorld"/>，格式「[依世界:「甲」3、「乙」1]」；沒有時回空字串。</summary>
+    private string TakeMissingByWorld()
+    {
+        if (_pcMissingByWorld.IsEmpty)
+        {
+            return string.Empty;
+        }
+
+        var parts = new List<string>();
+        foreach (var key in _pcMissingByWorld.Keys)
+        {
+            if (_pcMissingByWorld.TryRemove(key, out var n))
+            {
+                parts.Add($"「{key}」{n}");
+            }
+        }
+
+        return parts.Count == 0 ? string.Empty : $"[依世界:{string.Join("、", parts)}]";
     }
 
     protected virtual void Dispose(bool disposing)

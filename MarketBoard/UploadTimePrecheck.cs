@@ -11,7 +11,9 @@ namespace CriticalCommonLib.MarketBoard;
 // 本檔假設與契約（背景更新先問上傳時間；純邏輯＋基準檔讀寫，不碰 Dalamud）：
 // - 上傳時間沒變＝掛單與成交紀錄都沒變；快取裡唯一會隨時間變的衍生值是「N 日成交數」，由 UploadBaseline 在本機重算。
 // - 任何算不出來、對不上、問不到的情況都退回完整抓取（＝改前做法），不會拿舊資料冒充新資料。
-// - 「先問」本身要花一次請求；PrecheckBudget 保證整場累計的請求數不超過改前做法，最多多一次試探。
+// - 「先問」本身要花一次請求；PrecheckBudget 保證整場累計的請求數不超過改前做法，最多多一次試探，
+//   再加回應沒有時間的學習成本 PrecheckBudget.FreeLearningRequests 次。
+// - 對方認不得或回應沒有時間的（道具, 世界）記進 PrecheckExclusions，本場不再先問。
 
 /// <summary>N 日成交數的時間窗。<see cref="MarketPricing.FromApi(PricingAPIResponse, uint, int, DateTime)"/> 與基準重算共用，判斷式必須一致。</summary>
 public static class SaleWindow
@@ -110,6 +112,9 @@ public enum PrecheckSkip
     Mismatch,
     Stale,
     SaleWindow,
+
+    /// <summary>本場先問過一次、回應沒有這個世界的時間。</summary>
+    NoTime,
 }
 
 /// <summary>先問之後一件道具的去向。</summary>
@@ -187,12 +192,21 @@ public static class UploadTimePrecheck
 
 /// <summary>
 /// 先問上傳時間的請求額度。以改前做法為基準記帳：一批 n 件改前至少要 2n/滿批 次請求；
-/// 先問要 1 次，加上要重抓的 r 件最多 2·⌈r/滿批⌉ 次。額度 ≥1 才准先問，所以整場最多比改前多 1 次（第一次試探）。
+/// 先問要 1 次，加上要重抓的 r 件最多 2·⌈r/滿批⌉ 次。額度 ≥1 才准先問，所以整場最多比改前多 1 次（第一次試探），
+/// 再加 <see cref="FreeLearningRequests"/> 次回應沒有時間的學習成本。
 /// 非執行緒安全，只給查價佇列（並行度 1）用。
 /// </summary>
 public sealed class PrecheckBudget
 {
+    /// <summary>
+    /// 回應沒有時間的（道具, 世界）本場只會被先問一次（之後記進 <see cref="PrecheckExclusions"/>），
+    /// 那一次先問請求裡它們分攤的部分整場最多免記這麼多次；用完照常記帳。
+    /// </summary>
+    public const double FreeLearningRequests = 4;
+
     public double Credit { get; private set; } = 1;
+
+    public double FreeLearningLeft { get; private set; } = FreeLearningRequests;
 
     public bool CanAttempt => Credit >= 1;
 
@@ -201,11 +215,54 @@ public sealed class PrecheckBudget
         Credit -= 1;
     }
 
-    public void RecordResult(int items, int refetched, int fullBatch)
+    /// <param name="items">這組總件數（先問的＋不先問的）。</param>
+    /// <param name="refetched">要完整抓取的件數（含回應沒有時間的）。</param>
+    /// <param name="fullBatch">完整抓取一批的上限。</param>
+    /// <param name="candidates">先問的件數。</param>
+    /// <param name="noTime">先問的件數裡回應沒有時間的：當作本來就不先問，先問那 1 次請求只由其餘的分攤。</param>
+    public void RecordResult(int items, int refetched, int fullBatch, int candidates, int noTime)
     {
+        var share = candidates <= 0 ? 0 : Math.Clamp((double)noTime / candidates, 0, 1);
+        var free = Math.Min(share, FreeLearningLeft);
+        FreeLearningLeft -= free;
+        var precheckCost = 1 - free;
+        if (candidates > 0 && noTime >= candidates)
+        {
+            // 整批都沒有時間：要重抓的正是改前本來就要抓的，多花的只有先問那 1 次。
+            Credit -= precheckCost;
+            return;
+        }
+
         var baseline = 2.0 * items / fullBatch;
-        var spent = 1 + 2 * ((refetched + fullBatch - 1) / fullBatch);
+        var spent = precheckCost + 2 * ((refetched + fullBatch - 1) / fullBatch);
         Credit += baseline - spent;
+    }
+}
+
+/// <summary>
+/// 本場不再先問的（道具, 世界）與原因：對方認不得（照改前歸在「沒有基準」）或回應沒有時間。
+/// 只增不減，重新載入插件才清空。執行緒安全。
+/// </summary>
+public sealed class PrecheckExclusions
+{
+    private readonly ConcurrentDictionary<(uint ItemId, uint WorldId), PrecheckSkip> _entries = new();
+
+    public int Count => _entries.Count;
+
+    public void MarkUnsupported(uint itemId, uint worldId)
+    {
+        _entries[(itemId, worldId)] = PrecheckSkip.NoBaseline;
+    }
+
+    /// <summary>已因認不得而排除的不改原因。</summary>
+    public void MarkNoTime(uint itemId, uint worldId)
+    {
+        _entries.TryAdd((itemId, worldId), PrecheckSkip.NoTime);
+    }
+
+    public bool TryGet(uint itemId, uint worldId, out PrecheckSkip reason)
+    {
+        return _entries.TryGetValue((itemId, worldId), out reason);
     }
 }
 
