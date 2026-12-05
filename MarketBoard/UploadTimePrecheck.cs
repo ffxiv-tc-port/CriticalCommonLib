@@ -57,7 +57,7 @@ public sealed class UploadBaseline
     public static UploadBaseline? FromFetch(long? uploadTimeMs, RecentHistory[]? history, bool historyOk, bool historyTruncated,
         DateTime fetchedAt, int windowDays)
     {
-        if (uploadTimeMs is not > 0 || !historyOk || historyTruncated)
+        if (MissReason(uploadTimeMs, historyOk, historyTruncated) != BaselineMiss.None)
         {
             return null;
         }
@@ -78,6 +78,25 @@ public sealed class UploadBaseline
         var kept = inWindow.Count > MaxStoredSales ? inWindow.GetRange(0, MaxStoredSales) : inWindow;
         return new UploadBaseline(uploadTimeMs.Value, new DateTimeOffset(fetchedAt).ToUnixTimeMilliseconds(),
             fetchedAt.Ticks, windowDays, inWindow.Count, kept.ToArray());
+    }
+
+    /// <summary>
+    /// <see cref="FromFetch"/> 為什麼建不出基準；三個條件可能同時成立，依此順序只回第一個。
+    /// 成交紀錄請求失敗時上傳時間也少了一個來源，所以排在「沒有上傳時間」之前。
+    /// </summary>
+    public static BaselineMiss MissReason(long? uploadTimeMs, bool historyOk, bool historyTruncated)
+    {
+        if (!historyOk)
+        {
+            return BaselineMiss.HistoryFailed;
+        }
+
+        if (uploadTimeMs is not > 0)
+        {
+            return BaselineMiss.NoUploadTime;
+        }
+
+        return historyTruncated ? BaselineMiss.HistoryTruncated : BaselineMiss.None;
     }
 
     /// <summary>此刻的 N 日成交數；存的那幾筆全部出窗而總數比存的多時算不出，回 null。</summary>
@@ -102,6 +121,15 @@ public sealed class UploadBaseline
     {
         return new UploadBaseline(UploadTimeMs, FetchedAtUnixMs, stamp.Ticks, WindowDays, SaleTotal, OldestSales);
     }
+}
+
+/// <summary>完整抓取後建不出基準的原因（<see cref="UploadBaseline.MissReason"/>）。</summary>
+public enum BaselineMiss
+{
+    None,
+    HistoryFailed,
+    NoUploadTime,
+    HistoryTruncated,
 }
 
 /// <summary>背景更新的一件道具為什麼沒有先問、直接完整抓取。</summary>

@@ -40,6 +40,12 @@ namespace CriticalCommonLib.MarketBoard
         void RequestCheck(List<uint> itemIds, List<uint> worldIds, bool forceCheck);
         void RequestCheck(List<uint> itemIds, uint worldId, bool forceCheck);
         void RequestCheck(uint itemId, List<uint> worldIDs, bool forceCheck);
+
+        /// <summary>
+        /// 背包變動時用：快取裡還沒有這筆才排查價。已有的不論新舊都不排，由背景定時更新依 LastUpdate 年齡處理（那條可先問上傳時間）。
+        /// 不可交易、不能上市場、universalis 認不得的世界一律不排、回 false。
+        /// </summary>
+        bool RequestCheckIfMissing(uint itemId, uint worldId) => RequestCheck(itemId, worldId, false);
     }
 
     public enum MarketCachePricingResult

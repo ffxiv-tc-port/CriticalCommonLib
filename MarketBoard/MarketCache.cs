@@ -393,6 +393,17 @@ namespace CriticalCommonLib.MarketBoard
             return false;
         }
 
+        // 不看 listings：market_cache.csv 不存 listings，看它的話每次載入後持有的道具全部會被重抓一次。
+        public bool RequestCheckIfMissing(uint itemId, uint worldId)
+        {
+            if (_marketBoardCache.ContainsKey((itemId, worldId)))
+            {
+                return false;
+            }
+
+            return RequestCheck(itemId, worldId, false);
+        }
+
         public void RequestCheck(List<uint> itemIds, List<uint> worldIds, bool forceCheck)
         {
             foreach (var itemId in itemIds)

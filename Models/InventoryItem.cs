@@ -943,7 +943,7 @@ namespace CriticalCommonLib.Models
 
         public ulong[] ToNumeric()
         {
-            var serializedItem = new ulong[25 + GearSets?.Length ?? 0];
+            var serializedItem = new ulong[25 + (GearSets?.Length ?? 0)];
             serializedItem[0] = (ulong)Container;
             serializedItem[1] = (ulong)Slot;
             serializedItem[2] = ItemId;
