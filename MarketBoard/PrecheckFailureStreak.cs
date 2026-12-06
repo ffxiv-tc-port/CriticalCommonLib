@@ -5,7 +5,7 @@ namespace CriticalCommonLib.MarketBoard;
 /// <summary>
 /// 每個世界「先問上傳時間」連續失敗幾次。純邏輯、不碰 Dalamud；內部自己鎖。
 /// 契約：同一世界連續失敗達 <see cref="Threshold"/> 次起，每次失敗都回 true（呼叫端進入或延長冷卻）；
-/// 只有先問成功才歸零（冷卻期間不先問，所以冷卻結束後再失敗一次就再進冷卻）。
+/// 只有先問成功才歸零（冷卻期間只放 <see cref="PrecheckCooldown"/> 的探針，所以探針失敗或冷卻結束後再失敗一次就延長或再進冷卻）。
 /// </summary>
 public sealed class PrecheckFailureStreak
 {
