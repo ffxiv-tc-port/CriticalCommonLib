@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using AllaganLib.GameSheets.Sheets;
@@ -31,6 +32,9 @@ public unsafe class UnlockTrackerService : IUnlockTrackerService
         _characterMonitor = characterMonitor;
         _framework = framework;
         _inventoryMonitor = inventoryMonitor;
+        _checkUnlock = itemId => IsUnlocked(_itemSheet.GetRow(itemId), false);
+        _loggedOut = () => _characterMonitor.LocalContentId == 0;
+        _markUnlocked = itemId => UnlockedItems.Add(itemId);
         _framework.Update += FrameworkOnUpdate;
         _unlockedItemsToCheck = new Queue<uint>();
         _clientState.Login += ClientStateOnLogin;
@@ -58,33 +62,20 @@ public unsafe class UnlockTrackerService : IUnlockTrackerService
         CheckUnlockedItemQueue();
     }
 
+    /// <summary>每幀最多檢查幾件；登入時排入的四千多件分十來幀做完。</summary>
+    private const int MaxChecksPerFrame = 500;
+
+    private readonly Func<uint, bool?> _checkUnlock;
+    private readonly Func<bool> _loggedOut;
+    private readonly Action<uint> _markUnlocked;
+
     private void CheckUnlockedItemQueue()
     {
-        if (_unlockedItemsToCheck.TryPeek(out var result))
+        if (UnlockCheckQueue.Step(_unlockedItemsToCheck, MaxChecksPerFrame, _checkUnlock, _loggedOut, _markUnlocked)
+            == UnlockCheckQueue.StepResult.Finished)
         {
-            var item = _itemSheet.GetRow(result);
-            var unlockStatus = IsUnlocked(item, false);
-            if (unlockStatus != null)
-            {
-                if (_characterMonitor.LocalContentId == 0)
-                {
-                    _unlockedItemsToCheck.Clear();
-                    return;
-                }
-
-                _unlockedItemsToCheck.Dequeue();
-                if (unlockStatus == true) UnlockedItems.Add(item.RowId);
-
-                if (_unlockedItemsToCheck.Count == 0)
-                {
-                    _pluginLog.Verbose("Checked all items for acquisition status.");
-                    _framework.RunOnTick(() => { ItemUnlockStatusChanged?.Invoke(); });
-                }
-                else
-                {
-                    CheckUnlockedItemQueue();
-                }
-            }
+            _pluginLog.Verbose("Checked all items for acquisition status.");
+            _framework.RunOnTick(() => { ItemUnlockStatusChanged?.Invoke(); });
         }
     }
 

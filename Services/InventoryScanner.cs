@@ -112,6 +112,12 @@ namespace CriticalCommonLib.Services
                             .GetDelegateForFunctionPointer<ContainerInfoNetworkData>(
                                 _containerInfoNetworkHook.Address);
                 }
+                else
+                {
+                    // 這個 hook 是僱員各頁與公會儲物櫃「已載入」的唯一來源；解不到時 Dalamud 只寫一行特徵碼 Warning、不說後果。
+                    _pluginLog.Information("ContainerInfo 特徵碼這個版本對不上：僱員背包與公會儲物櫃不會更新，"
+                                           + "會停在上次存下的內容（連帶別的插件讀到的僱員掛售也是舊的）；其餘背包照常。");
+                }
 
                 _containerInfoNetworkHook?.Enable();
                 _pluginLog.Information($"[LoadDiag] InventoryScanner 框架執行緒初始化（特徵碼＋hook）{loadTimer}");

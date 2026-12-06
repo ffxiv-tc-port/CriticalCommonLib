@@ -114,6 +114,10 @@ namespace CriticalCommonLib.Services
                 {
                     OnInventoryChanged?.Invoke(new List<InventoryChange>());
                 });
+
+                // AllItems（存檔快照、計數 IPC 讀的那份）要重建；走背景那一輪，不在這裡直接重建：
+                // 那一輪可能正在往 _inventories 加僱員，同時列舉會擲「集合已修改」。未登入時那一輪不跑，登入後第一輪才重建。
+                GenerateInventories(InventoryGenerateReason.InventoryChanged);
             }
         }
         public void LoadExistingData(List<InventoryItem> inventories)

@@ -147,7 +147,9 @@ namespace CriticalCommonLib.Services
 
         public unsafe byte ItemHoveredDetour(IntPtr a1, IntPtr* a2, int* containerid, ushort* slotid, IntPtr a5, uint slotidint, IntPtr a7) {
             var returnValue = _itemHoveredHook!.Original(a1, a2, containerid, slotid, a5, slotidint, a7);
-            HoveredItem = *(InventoryItem*) (a7);
+            // 判空只擋得住 0；改版後特徵碼若換到別的被呼叫函式，a7 就不是道具指標（改版日要比對 E8 解出的目標）。
+            HoveredItem = a7 != IntPtr.Zero ? *(InventoryItem*) (a7) : default;
+
             return returnValue;
         }
 
