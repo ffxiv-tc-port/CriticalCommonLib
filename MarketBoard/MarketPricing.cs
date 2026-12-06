@@ -28,6 +28,20 @@ public class MarketPricing  : ICsv, Helpers.ICsvFields
     public Listing[]? listings;
 
     /// <summary>
+    /// 這次的成交紀錄請求失敗（不存檔）：成交數與最後成交日不是真值，寫進快取前用 <see cref="KeepHistoryFrom"/> 沿用前一筆。
+    /// 刻意不用 -1 之類的哨兵：那兩個欄位會進 csv 與篩選比較。
+    /// </summary>
+    public bool HistoryUnavailable { get; set; }
+
+    public void KeepHistoryFrom(MarketPricing previous)
+    {
+        SevenDaySellCount = previous.SevenDaySellCount;
+        LastSellDate = previous.LastSellDate;
+        recentHistory = previous.recentHistory ?? recentHistory;
+        HistoryUnavailable = previous.HistoryUnavailable;
+    }
+
+    /// <summary>
     /// 留在記憶體裡的成交紀錄筆數上限。API 回的順序由新到舊,取前面就是最近幾筆。
     /// </summary>
     private const int RetainedHistoryEntries = 20;

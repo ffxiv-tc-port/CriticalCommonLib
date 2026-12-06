@@ -76,6 +76,53 @@ namespace CriticalCommonLib.MarketBoard
             LoadDiag.Record("市場價格快取", loadTimer);
             _universalis.ItemPriceRetrieved += UniversalisOnItemPriceRetrieved;
             _universalis.ItemPriceConfirmed += UniversalisOnItemPriceConfirmed;
+            _universalis.ItemPriceAbandoned += UniversalisOnItemPriceAbandoned;
+        }
+
+        /// <summary>
+        /// 查價放棄的（道具, 世界）→ 到期時刻（Environment.TickCount64）。到期前不自動重排（強制查價不受限），
+        /// 沒有快取的顯示成沒有資料而不是「載入中」；查價成功就清掉。
+        /// 不能只把它從 <see cref="_requestedItems"/> 拿掉：表格每幀都會再排，對方沒資料的道具就變成每 5 秒一次請求。
+        /// </summary>
+        private readonly ConcurrentDictionary<(uint, uint), long> _holdUntil = new();
+
+        private static readonly TimeSpan TransientHold = TimeSpan.FromMinutes(30);
+        private static readonly TimeSpan MaxNoDataHold = TimeSpan.FromHours(3);
+
+        /// <summary>確定沒資料的暫停：最多 3 小時，且不超過背景更新年限的一半（之後上傳的新資料不會被擋太久）。</summary>
+        private TimeSpan NoDataHold
+        {
+            get
+            {
+                var half = TimeSpan.FromHours(Math.Max(1, _marketCacheConfiguration.CacheMaxAgeHours) / 2.0);
+                return half < MaxNoDataHold ? half : MaxNoDataHold;
+            }
+        }
+
+        private void UniversalisOnItemPriceAbandoned(IReadOnlyList<uint> itemIds, uint worldId, bool noData)
+        {
+            var until = Environment.TickCount64 + (long)(noData ? NoDataHold : TransientHold).TotalMilliseconds;
+            foreach (var itemId in itemIds)
+            {
+                _holdUntil[(itemId, worldId)] = until;
+                _requestedItems.TryRemove((itemId, worldId), out _);
+            }
+        }
+
+        private bool OnHold(uint itemId, uint worldId)
+        {
+            if (!_holdUntil.TryGetValue((itemId, worldId), out var until))
+            {
+                return false;
+            }
+
+            if (Environment.TickCount64 < until)
+            {
+                return true;
+            }
+
+            _holdUntil.TryRemove(new KeyValuePair<(uint, uint), long>((itemId, worldId), until));
+            return false;
         }
 
         private bool _disposed;
@@ -123,6 +170,7 @@ namespace CriticalCommonLib.MarketBoard
             {
                 _universalis.ItemPriceRetrieved -= UniversalisOnItemPriceRetrieved;
                 _universalis.ItemPriceConfirmed -= UniversalisOnItemPriceConfirmed;
+                _universalis.ItemPriceAbandoned -= UniversalisOnItemPriceAbandoned;
             }
             _disposed = true;
         }
@@ -327,9 +375,10 @@ namespace CriticalCommonLib.MarketBoard
             }
 
             //No pricing available
+            // 自動下載關著、快取沒有：回 null（不知道），不給均價 0 的空物件，顯示端照 NoPricing 畫成未查價。
             if (!_marketCacheConfiguration.AutoRequest && !forceCheck)
             {
-                marketPricing = new MarketPricing();
+                marketPricing = null;
                 return MarketCachePricingResult.NoPricing;
             }
 
@@ -339,6 +388,11 @@ namespace CriticalCommonLib.MarketBoard
             if (!_marketable.IsMarketable(itemId))
             {
                 return MarketCachePricingResult.Untradable;
+            }
+
+            if (!forceCheck && OnHold(itemId, worldId))
+            {
+                return MarketCachePricingResult.NoPricing;
             }
 
             //Pricing queued
@@ -376,6 +430,11 @@ namespace CriticalCommonLib.MarketBoard
 
             // 不可交易、不能上市場：universalis 不會有價格，不排也不記成「已請求」。
             if (!_marketable.IsMarketable(itemId))
+            {
+                return false;
+            }
+
+            if (!forceCheck && OnHold(itemId, worldId))
             {
                 return false;
             }
@@ -433,8 +492,14 @@ namespace CriticalCommonLib.MarketBoard
 
         internal void UpdateEntry(uint itemId, uint worldId, MarketPricing pricingResponse)
         {
+            if (pricingResponse.HistoryUnavailable && _marketBoardCache.TryGetValue((itemId, worldId), out var previous))
+            {
+                pricingResponse.KeepHistoryFrom(previous);
+            }
+
             _marketBoardCache[(itemId, worldId)] = pricingResponse;
             _requestedItems.TryRemove((itemId, worldId), out _);
+            _holdUntil.TryRemove((itemId, worldId), out _);
             SaveCache();
             _mediator?.Publish(new MarketCacheUpdatedMessage(itemId, worldId));
         }

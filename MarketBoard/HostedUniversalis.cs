@@ -125,13 +125,46 @@ public class HostedUniversalis : BackgroundService, IUniversalis
     private readonly List<(uint WorldId, PrecheckGroup Group)> _precheckDue = new();
 
     /// <summary>先問的彙總計數，全部走 Interlocked，彙總時歸零。</summary>
-    private int _pcBatches, _pcItems, _pcUnchanged, _pcChanged, _pcFailed, _pcMissing, _pcWindow;
+    private int _pcBatches, _pcItems, _pcUnchanged, _pcChanged, _pcFailed, _pcMissing, _pcWindow, _pcRateLimited;
     private int _skipNoBaseline, _skipMismatch, _skipStale, _skipWindow, _skipThrottled, _skipSmall, _skipNoTime;
+
+    /// <summary>HTTP 429 之後等多久再送（完整抓取與先問相同）。</summary>
+    private static readonly TimeSpan RateLimitWait = TimeSpan.FromMinutes(1);
+
+    /// <summary>
+    /// 收到 429 起到這個時刻（DateTime.Ticks）為止，所有世界都不送新請求、先記著到時再送。
+    /// 重試改成不佔佇列之後，佇列不再因等待而停住；這個暫停保住「被限流就整體慢下來」。
+    /// </summary>
+    private long _rateLimitedUntilTicks;
+
+    private DateTime MarkRateLimited()
+    {
+        var until = DateTime.Now + RateLimitWait;
+        long current;
+        do
+        {
+            current = Interlocked.Read(ref _rateLimitedUntilTicks);
+            if (current >= until.Ticks)
+            {
+                return new DateTime(current, DateTimeKind.Local);
+            }
+        }
+        while (Interlocked.CompareExchange(ref _rateLimitedUntilTicks, until.Ticks, current) != current);
+
+        return until;
+    }
+
+    private bool InRateLimitPause(out DateTime until)
+    {
+        var ticks = Interlocked.Read(ref _rateLimitedUntilTicks);
+        until = new DateTime(ticks, DateTimeKind.Local);
+        return ticks > DateTime.Now.Ticks;
+    }
 
     /// <summary>先問回應沒有時間的件數依世界名稱分；彙總時取走。</summary>
     private readonly ConcurrentDictionary<string, int> _pcMissingByWorld = new();
 
-    /// <summary>由背景定時更新排入、還沒查成功的（道具, 世界）。只用於彙總分來源，不影響查價本身。</summary>
+    /// <summary>由背景定時更新排入、還沒查成功的（道具, 世界）。用於彙總分來源，以及 TCToolbox 共用暫停只擋背景更新。</summary>
     private readonly ConcurrentDictionary<(uint, uint), byte> _backgroundKeys = new();
 
     /// <summary>
@@ -149,7 +182,12 @@ public class HostedUniversalis : BackgroundService, IUniversalis
     private sealed class DeferredWorld
     {
         public DateTime Due;
+
+        /// <summary>介面觸發的完整抓取；放回時照介面送（不受 TCToolbox 共用暫停約束）。</summary>
         public readonly HashSet<uint> Direct = new();
+
+        /// <summary>背景更新的完整抓取；放回時照背景送。同一件同時在 <see cref="Direct"/> 時以介面為準。</summary>
+        public readonly HashSet<uint> BackgroundDirect = new();
 
         /// <summary>先問的候選（值＝排入時快取那筆的 LastUpdate）；退避結束照背景更新重排，仍可先問。</summary>
         public readonly Dictionary<uint, DateTime> Candidates = new();
@@ -159,6 +197,34 @@ public class HostedUniversalis : BackgroundService, IUniversalis
     private readonly Dictionary<uint, DeferredWorld> _deferred = new();
     private long _deferredEarliestDueTicks = long.MaxValue;
     private readonly List<(uint WorldId, DeferredWorld Items)> _deferredDue = new();
+
+    /// <summary>
+    /// 先問之後要完整抓取的背景道具，依世界暫存：湊滿一批就送；該世界沒有排著或在跑的先問、或暫存滿 <see cref="RefetchMaxWait"/> 才把零頭交給一般佇列。
+    /// 受 <see cref="_refetchLock"/> 保護（鎖順序：<see cref="_refetchLock"/> 先於 <see cref="_precheckLock"/>）。介面查價不經這裡。
+    /// </summary>
+    private sealed class RefetchStage
+    {
+        public DateTime FirstAdded;
+        public readonly HashSet<uint> Items = new();
+    }
+
+    private static readonly TimeSpan RefetchMaxWait = TimeSpan.FromSeconds(60);
+    private readonly object _refetchLock = new();
+    private readonly Dictionary<uint, RefetchStage> _refetchStaging = new();
+    private int _refetchStagedWorlds;
+    private readonly List<(uint WorldId, HashSet<uint> Items)> _refetchDue = new();
+
+    /// <summary>已排進佇列、還沒把結果交回框架執行緒的先問批數。受 <see cref="_precheckLock"/> 保護。</summary>
+    private readonly Dictionary<uint, int> _precheckOutstanding = new();
+
+    /// <summary>
+    /// 零星失敗與 429 的重試：記到期時間，到期才排回佇列（不在並行度 1 的佇列裡等，免得擋住別的世界與介面查價）。
+    /// 受 <see cref="_retryLock"/> 保護；等待期間仍計入 <see cref="QueuedCount"/>。
+    /// </summary>
+    private readonly object _retryLock = new();
+    private readonly List<(uint WorldId, List<uint> Items, uint Attempt, DateTime Due)> _retries = new();
+    private long _retryEarliestDueTicks = long.MaxValue;
+    private readonly List<(uint WorldId, List<uint> Items, uint Attempt, DateTime Due)> _retriesDue = new();
 
     /// <summary>
     /// 一次最多查幾筆。
@@ -275,12 +341,24 @@ public class HostedUniversalis : BackgroundService, IUniversalis
         {
             ReleaseDueDeferred();
         }
+
+        if (Volatile.Read(ref _retryEarliestDueTicks) <= DateTime.Now.Ticks)
+        {
+            DispatchDueRetries();
+        }
+
+        if (Volatile.Read(ref _refetchStagedWorlds) > 0)
+        {
+            FlushStagedRefetch();
+        }
     }
 
     /// <summary>
     /// 呼叫端已把 <paramref name="direct"/>／<paramref name="candidates"/> 從佇列計數扣掉。同一件同時在兩邊時只留完整抓取。
     /// </summary>
-    private void Defer(uint worldId, DateTime due, IEnumerable<uint>? direct, IReadOnlyDictionary<uint, DateTime>? candidates)
+    /// <param name="directBackground">完整抓取那些的來源：true＝背景更新、false＝介面、null＝逐件看 <see cref="_backgroundKeys"/>。</param>
+    private void Defer(uint worldId, DateTime due, IEnumerable<uint>? direct, IReadOnlyDictionary<uint, DateTime>? candidates,
+        bool? directBackground)
     {
         lock (_deferLock)
         {
@@ -299,7 +377,18 @@ public class HostedUniversalis : BackgroundService, IUniversalis
                 foreach (var itemId in direct)
                 {
                     entry.Candidates.Remove(itemId);
-                    entry.Direct.Add(itemId);
+                    if (directBackground ?? _backgroundKeys.ContainsKey((itemId, worldId)))
+                    {
+                        if (!entry.Direct.Contains(itemId))
+                        {
+                            entry.BackgroundDirect.Add(itemId);
+                        }
+                    }
+                    else
+                    {
+                        entry.BackgroundDirect.Remove(itemId);
+                        entry.Direct.Add(itemId);
+                    }
                 }
             }
 
@@ -307,7 +396,7 @@ public class HostedUniversalis : BackgroundService, IUniversalis
             {
                 foreach (var (itemId, lastUpdate) in candidates)
                 {
-                    if (!entry.Direct.Contains(itemId))
+                    if (!entry.Direct.Contains(itemId) && !entry.BackgroundDirect.Contains(itemId))
                     {
                         entry.Candidates[itemId] = lastUpdate;
                     }
@@ -330,7 +419,7 @@ public class HostedUniversalis : BackgroundService, IUniversalis
         Volatile.Write(ref _deferredEarliestDueTicks, earliest);
     }
 
-    /// <summary>框架執行緒。退避到期的世界：完整抓取的照原來源重排、先問候選照背景更新重排。</summary>
+    /// <summary>框架執行緒。退避到期的世界：完整抓取的照記下的來源（介面／背景）重排、先問候選照背景更新重排。</summary>
     private void ReleaseDueDeferred()
     {
         var now = DateTime.Now;
@@ -355,13 +444,19 @@ public class HostedUniversalis : BackgroundService, IUniversalis
 
         foreach (var (worldId, entry) in _deferredDue)
         {
+            var direct = entry.Direct.Count + entry.BackgroundDirect.Count;
             Logger.LogInformation(
                 "universalis 對世界「{WorldName}」的暫停結束,補送暫停期間記下的 {Count} 件(完整抓取 {Direct}、先問候選 {Candidates})。",
-                WorldLabelForFramework(worldId), entry.Direct.Count + entry.Candidates.Count, entry.Direct.Count,
+                WorldLabelForFramework(worldId), direct + entry.Candidates.Count, direct,
                 entry.Candidates.Count);
             foreach (var itemId in entry.Direct)
             {
-                QueuePriceCheck(itemId, worldId, _backgroundKeys.ContainsKey((itemId, worldId)));
+                QueuePriceCheck(itemId, worldId, false);
+            }
+
+            foreach (var itemId in entry.BackgroundDirect)
+            {
+                QueuePriceCheck(itemId, worldId, true);
             }
 
             foreach (var (itemId, lastUpdate) in entry.Candidates)
@@ -371,6 +466,176 @@ public class HostedUniversalis : BackgroundService, IUniversalis
         }
 
         _deferredDue.Clear();
+    }
+
+    /// <summary>查價佇列上呼叫。這批不釋放佇列計數，到期排回時也不再加。</summary>
+    private void ScheduleRetry(List<uint> itemIds, uint worldId, uint attempt, DateTime due)
+    {
+        lock (_retryLock)
+        {
+            _retries.Add((worldId, itemIds, attempt, due));
+            RecomputeRetryDue();
+        }
+    }
+
+    /// <summary>呼叫端持有 <see cref="_retryLock"/>。</summary>
+    private void RecomputeRetryDue()
+    {
+        var earliest = long.MaxValue;
+        foreach (var retry in _retries)
+        {
+            earliest = Math.Min(earliest, retry.Due.Ticks);
+        }
+
+        Volatile.Write(ref _retryEarliestDueTicks, earliest);
+    }
+
+    /// <summary>框架執行緒。</summary>
+    private void DispatchDueRetries()
+    {
+        var now = DateTime.Now;
+        _retriesDue.Clear();
+        lock (_retryLock)
+        {
+            for (var i = _retries.Count - 1; i >= 0; i--)
+            {
+                if (_retries[i].Due <= now)
+                {
+                    _retriesDue.Add(_retries[i]);
+                    _retries.RemoveAt(i);
+                }
+            }
+
+            RecomputeRetryDue();
+        }
+
+        foreach (var (worldId, items, attempt, _) in _retriesDue)
+        {
+            UniversalisQueue.QueueBackgroundWorkItemAsync(token => RetrieveMarketBoardPrices(items, worldId, token, attempt));
+        }
+
+        _retriesDue.Clear();
+    }
+
+    /// <summary>呼叫端持有 <see cref="_precheckLock"/>：先問那組從暫存移出、要排進佇列的那一刻記上。</summary>
+    private void MarkPrecheckOutstanding(uint worldId)
+    {
+        _precheckOutstanding.TryGetValue(worldId, out var n);
+        _precheckOutstanding[worldId] = n + 1;
+    }
+
+    private void PrecheckDone(uint worldId)
+    {
+        lock (_precheckLock)
+        {
+            if (_precheckOutstanding.TryGetValue(worldId, out var n))
+            {
+                if (n <= 1)
+                {
+                    _precheckOutstanding.Remove(worldId);
+                }
+                else
+                {
+                    _precheckOutstanding[worldId] = n - 1;
+                }
+            }
+        }
+    }
+
+    private bool HasPendingPrecheck(uint worldId)
+    {
+        lock (_precheckLock)
+        {
+            return _precheckPending.ContainsKey(worldId) || _precheckOutstanding.ContainsKey(worldId);
+        }
+    }
+
+    /// <summary>先問之後要完整抓取的背景道具：湊滿整批的直接送，零頭留著等 <see cref="FlushStagedRefetch"/>。</summary>
+    private void StageRefetch(List<uint> refetch, uint worldId)
+    {
+        if (refetch.Count == 0)
+        {
+            return;
+        }
+
+        List<HashSet<uint>>? full = null;
+        lock (_refetchLock)
+        {
+            if (!_refetchStaging.TryGetValue(worldId, out var stage))
+            {
+                stage = new RefetchStage { FirstAdded = DateTime.Now };
+                _refetchStaging[worldId] = stage;
+            }
+
+            foreach (var itemId in refetch)
+            {
+                stage.Items.Add(itemId);
+            }
+
+            while (stage.Items.Count >= MaxBatchSize)
+            {
+                var batch = new HashSet<uint>(stage.Items.Take(MaxBatchSize));
+                stage.Items.ExceptWith(batch);
+                full ??= new List<HashSet<uint>>();
+                full.Add(batch);
+            }
+
+            if (stage.Items.Count == 0)
+            {
+                _refetchStaging.Remove(worldId);
+            }
+
+            Volatile.Write(ref _refetchStagedWorlds, _refetchStaging.Count);
+        }
+
+        if (full == null)
+        {
+            return;
+        }
+
+        foreach (var batch in full)
+        {
+            foreach (var itemId in batch)
+            {
+                _backgroundKeys[(itemId, worldId)] = default;
+            }
+
+            SendQueuedBatch(batch, worldId);
+        }
+    }
+
+    /// <summary>框架執行緒。零頭交給一般佇列（和同世界其他待送的併批，5 秒後送）。</summary>
+    private void FlushStagedRefetch()
+    {
+        var now = DateTime.Now;
+        _refetchDue.Clear();
+        lock (_refetchLock)
+        {
+            foreach (var (worldId, stage) in _refetchStaging)
+            {
+                if (now - stage.FirstAdded >= RefetchMaxWait || !HasPendingPrecheck(worldId))
+                {
+                    _refetchDue.Add((worldId, stage.Items));
+                }
+            }
+
+            foreach (var due in _refetchDue)
+            {
+                _refetchStaging.Remove(due.WorldId);
+            }
+
+            Volatile.Write(ref _refetchStagedWorlds, _refetchStaging.Count);
+        }
+
+        foreach (var (worldId, items) in _refetchDue)
+        {
+            foreach (var itemId in items)
+            {
+                QueuePriceCheck(itemId, worldId, true);
+            }
+        }
+
+        _refetchDue.Clear();
     }
 
     /// <summary>框架執行緒用：不寫進 <see cref="_worldNames"/>（那份只在查價佇列上讀寫）。</summary>
@@ -418,10 +683,40 @@ public class HostedUniversalis : BackgroundService, IUniversalis
         return true;
     }
 
-    private void ReportHubFailure(HttpStatusCode? statusCode)
+    private void ReportHubFailure(HttpStatusCode? statusCode, int retryAfterSec = 0)
         => _hub.Report(statusCode == HttpStatusCode.TooManyRequests
             ? TcUniversalisHubClient.OutcomeRateLimited
-            : TcUniversalisHubClient.OutcomeTransient, 0);
+            : TcUniversalisHubClient.OutcomeTransient, retryAfterSec);
+
+    /// <summary>每個世界最多每 <see cref="HubSuccessInterval"/> 回報一次成功（TCToolbox 只有成功回報會解除暫停、把加倍歸零）。</summary>
+    private void ReportHubSuccess(uint worldId)
+    {
+        var now = Environment.TickCount64;
+        var last = _hubSuccessReportedAt.GetOrAdd(worldId, long.MinValue / 2);
+        if (now - last < (long)HubSuccessInterval.TotalMilliseconds
+            || !_hubSuccessReportedAt.TryUpdate(worldId, now, last))
+        {
+            return;
+        }
+
+        _hub.Report(TcUniversalisHubClient.OutcomeSuccess, 0);
+    }
+
+    private static readonly TimeSpan HubSuccessInterval = TimeSpan.FromSeconds(30);
+    private readonly ConcurrentDictionary<uint, long> _hubSuccessReportedAt = new();
+
+    /// <summary>回應的 Retry-After（秒，0～600）；沒給或讀不懂回 0（對方退回自己的預設）。</summary>
+    private static int RetryAfterSeconds(HttpResponseMessage response)
+    {
+        var retryAfter = response.Headers.RetryAfter;
+        TimeSpan? delta = retryAfter?.Delta;
+        if (delta == null && retryAfter?.Date is { } date)
+        {
+            delta = date - DateTimeOffset.UtcNow;
+        }
+
+        return delta is { } d ? (int)Math.Clamp(Math.Ceiling(d.TotalSeconds), 0, 600) : 0;
+    }
 
     /// <summary>查價佇列上呼叫。這個世界退避中時回 true 並給出結束時間。</summary>
     private bool InWorldBackoff(uint worldId, DateTime now, out DateTime until)
@@ -478,9 +773,26 @@ public class HostedUniversalis : BackgroundService, IUniversalis
     // lambda 放在這裡而不是迴圈裡：捕獲迴圈變數時，每一輪開頭就配置閉包物件（沒到期的那幾輪也是）。
     private void QueueDueWorld(uint worldId)
     {
-        _queueWorldItemIds.Remove(worldId, out var fullList);
-        Interlocked.Add(ref _queuedCount, fullList.Item2.Count);
-        UniversalisQueue.QueueBackgroundWorkItemAsync(token => RetrieveMarketBoardPrices(fullList.Item2, worldId,token));
+        HashSet<uint>? due = null;
+        lock (_queueLock)
+        {
+            if (_queueWorldItemIds.TryGetValue(worldId, out var entry) && entry.Item1 < DateTime.Now)
+            {
+                _queueWorldItemIds.TryRemove(worldId, out _);
+                due = entry.Item2;
+            }
+        }
+
+        if (due != null)
+        {
+            SendQueuedBatch(due, worldId);
+        }
+    }
+
+    private void SendQueuedBatch(HashSet<uint> items, uint worldId)
+    {
+        Interlocked.Add(ref _queuedCount, items.Count);
+        UniversalisQueue.QueueBackgroundWorkItemAsync(token => RetrieveMarketBoardPrices(items, worldId, token));
     }
 
     public override async Task StopAsync(CancellationToken cancellationToken)
@@ -575,6 +887,28 @@ public class HostedUniversalis : BackgroundService, IUniversalis
     }
 
     public event ItemPriceRetrievedDelegate? ItemPriceRetrieved;
+    public event ItemPriceAbandonedDelegate? ItemPriceAbandoned;
+
+    /// <summary>這批不會再有 <see cref="ItemPriceRetrieved"/>：通知快取解除「排著」，否則它們要到重載才會再更新。</summary>
+    private void Abandon(IEnumerable<uint> itemIds, uint worldId, bool noData)
+    {
+        var ids = itemIds.ToArray();
+        if (ids.Length == 0)
+        {
+            return;
+        }
+
+        foreach (var itemId in ids)
+        {
+            _backgroundKeys.TryRemove((itemId, worldId), out _);
+        }
+
+        Interlocked.Add(ref noData ? ref _abandonedNoData : ref _abandonedTransient, ids.Length);
+        _ = _framework.RunOnFrameworkThread(() => ItemPriceAbandoned?.Invoke(ids, worldId, noData));
+    }
+
+    private int _abandonedNoData, _abandonedTransient;
+
     public void SetSaleHistoryLimit(int limit)
     {
     }
@@ -611,17 +945,35 @@ public class HostedUniversalis : BackgroundService, IUniversalis
         {
             _backgroundKeys.TryRemove((itemId, worldId), out _);
         }
-        _queueWorldItemIds.TryAdd(worldId, (DateTime.Now.AddSeconds(QueueTime), []));
-        _queueWorldItemIds[worldId].Item2.Add(itemId);
-        if (_queueWorldItemIds[worldId].Item2.Count == MaxBatchSize)
+        HashSet<uint>? full = null;
+        lock (_queueLock)
         {
-            _queueWorldItemIds.Remove(worldId, out var fullList);
-            Interlocked.Add(ref _queuedCount, fullList.Item2.Count);
-            UniversalisQueue.QueueBackgroundWorkItemAsync(token => RetrieveMarketBoardPrices(fullList.Item2, worldId,token));
+            if (!_queueWorldItemIds.TryGetValue(worldId, out var entry))
+            {
+                entry = (DateTime.Now.AddSeconds(QueueTime), []);
+                _queueWorldItemIds[worldId] = entry;
+            }
+
+            entry.Item2.Add(itemId);
+            if (entry.Item2.Count >= MaxBatchSize)
+            {
+                _queueWorldItemIds.TryRemove(worldId, out _);
+                full = entry.Item2;
+            }
+        }
+
+        if (full != null)
+        {
+            SendQueuedBatch(full, worldId);
         }
     }
 
-    private ConcurrentDictionary<uint, (DateTime,HashSet<uint>)> _queueWorldItemIds = new();
+    /// <summary>
+    /// 加入、取數、移出一律在 <see cref="_queueLock"/> 內（呼叫端有執行緒池也有框架執行緒）；移出去的 HashSet 之後不會再被加入。
+    /// 框架執行緒的到期掃描不拿鎖列舉（ConcurrentDictionary 可以），到期與否在鎖內重查。
+    /// </summary>
+    private readonly object _queueLock = new();
+    private readonly ConcurrentDictionary<uint, (DateTime,HashSet<uint>)> _queueWorldItemIds = new();
     private readonly ReusableDictionaryEnumerator<uint, (DateTime,HashSet<uint>)> _queueEnumerator = new();
     private int _queuedCount;
 
@@ -673,6 +1025,7 @@ public class HostedUniversalis : BackgroundService, IUniversalis
                 {
                     _precheckPending.Remove(worldId);
                     RecomputePrecheckDue();
+                    MarkPrecheckOutstanding(worldId);
                     ready = group;
                 }
             }
@@ -748,6 +1101,10 @@ public class HostedUniversalis : BackgroundService, IUniversalis
                 if (group.Due <= now)
                 {
                     _precheckDue.Add((worldId, group));
+                    if (group.Candidates.Count >= MinPrecheckBatch)
+                    {
+                        MarkPrecheckOutstanding(worldId);
+                    }
                 }
             }
 
@@ -796,6 +1153,8 @@ public class HostedUniversalis : BackgroundService, IUniversalis
     {
         var items = group.Candidates;
         var total = items.Count + group.Direct.Count;
+        var handedOff = false;
+        var forwarded = false;
         try
         {
             if (token.IsCancellationRequested)
@@ -805,13 +1164,22 @@ public class HostedUniversalis : BackgroundService, IUniversalis
 
             if (InWorldBackoff(worldId, DateTime.Now, out var backoffUntil))
             {
-                Defer(worldId, backoffUntil, group.Direct, items);
+                Defer(worldId, backoffUntil, group.Direct, items, true);
+                handedOff = true;
                 return;
             }
 
             if (InSharedPause(worldId, total, out var sharedUntil))
             {
-                Defer(worldId, sharedUntil, group.Direct, items);
+                Defer(worldId, sharedUntil, group.Direct, items, true);
+                handedOff = true;
+                return;
+            }
+
+            if (InRateLimitPause(out var rateLimitUntil))
+            {
+                Defer(worldId, rateLimitUntil, group.Direct, items, true);
+                handedOff = true;
                 return;
             }
 
@@ -819,11 +1187,11 @@ public class HostedUniversalis : BackgroundService, IUniversalis
                 || (_precheckCooldownUntil.TryGetValue(worldId, out var until) && DateTime.Now < until))
             {
                 Interlocked.Add(ref _skipThrottled, items.Count);
-                ForwardOnFramework(group.Direct.Concat(items.Keys).ToList(), worldId, null);
+                handedOff = forwarded = ForwardOnFramework(group.Direct.Concat(items.Keys).ToList(), worldId, null);
                 return;
             }
 
-            var (times, unsupported, failure, transient) = await QueryAggregatedAsync(items.Keys, worldId, token);
+            var (times, unsupported, failure, transient, rateLimited) = await QueryAggregatedAsync(items.Keys, worldId, token);
             if (token.IsCancellationRequested)
             {
                 return;
@@ -831,6 +1199,20 @@ public class HostedUniversalis : BackgroundService, IUniversalis
 
             Interlocked.Increment(ref _pcBatches);
             Interlocked.Add(ref _pcItems, items.Count);
+            if (times == null && rateLimited)
+            {
+                // 比照完整抓取遇 429：整組等一分鐘再完整抓取；不立刻改送、也不算進連續失敗（不觸發冷卻）。
+                _precheckBudget.RecordFailure();
+                Interlocked.Add(ref _pcRateLimited, total);
+                Logger.LogWarning(
+                    "universalis 回報請求過於頻繁(HTTP 429),先問上傳時間這批 {Count} 件一分鐘後改完整抓取。若你同時開著多個會查市場的外掛,這是最常見的原因。",
+                    total);
+                Defer(worldId, MarkRateLimited(), group.Direct.Concat(items.Keys), null, true);
+                handedOff = true;
+                LogBudgetExhaustedOnce();
+                return;
+            }
+
             if (times == null)
             {
                 _precheckBudget.RecordFailure();
@@ -864,11 +1246,12 @@ public class HostedUniversalis : BackgroundService, IUniversalis
                 if (triggered)
                 {
                     // 照先問失敗的既有語意改完整抓取，只是延到退避結束才送。
-                    Defer(worldId, backoffUntil, group.Direct.Concat(items.Keys), null);
+                    Defer(worldId, backoffUntil, group.Direct.Concat(items.Keys), null, true);
+                    handedOff = true;
                 }
                 else
                 {
-                    ForwardOnFramework(group.Direct.Concat(items.Keys).ToList(), worldId, null);
+                    handedOff = forwarded = ForwardOnFramework(group.Direct.Concat(items.Keys).ToList(), worldId, null);
                 }
 
                 LogBudgetExhaustedOnce();
@@ -928,23 +1311,39 @@ public class HostedUniversalis : BackgroundService, IUniversalis
             }
 
             _precheckBudget.RecordResult(total, refetch.Count, MaxBatchSize, items.Count, noTime);
-            ForwardOnFramework(refetch, worldId, confirmed.Count == 0 ? null : (confirmed, now));
+            handedOff = forwarded = ForwardOnFramework(refetch, worldId, confirmed.Count == 0 ? null : (confirmed, now));
             LogBudgetExhaustedOnce();
             SaveBaselines(false);
             TallyPrecheck();
         }
+        catch (Exception ex) when (!token.IsCancellationRequested)
+        {
+            Logger.LogError(ex, "universalis 先問上傳時間發生未預期的例外(世界 id {WorldId},{Count} 件)。", worldId, total);
+            if (!handedOff)
+            {
+                Abandon(group.Direct.Concat(items.Keys), worldId, false);
+            }
+        }
         finally
         {
             ReleaseQueued(total);
+            if (!forwarded)
+            {
+                PrecheckDone(worldId);
+            }
         }
     }
 
-    /// <summary>確認與重排都回框架執行緒做：<see cref="QueuePriceCheck(uint, uint, bool)"/> 的佇列與 FrameworkOnUpdate 同執行緒才不會搶。</summary>
-    private void ForwardOnFramework(List<uint> refetch, uint worldId,
+    /// <summary>
+    /// 確認回框架執行緒送（事件契約）；要完整抓取的進 <see cref="StageRefetch"/> 併批。
+    /// 這組先問的「排著」記號在同一個框架執行緒回呼裡解除、早於暫存判斷，零頭才不會被當成還有先問在排而多等。回傳 true＝已接手解除記號。
+    /// </summary>
+    private bool ForwardOnFramework(List<uint> refetch, uint worldId,
         (List<(uint ItemId, DateTime Expected, int SaleCount)> Items, DateTime Now)? confirmed)
     {
         _ = _framework.RunOnFrameworkThread(() =>
         {
+            PrecheckDone(worldId);
             if (confirmed is { } c)
             {
                 foreach (var (itemId, expected, saleCount) in c.Items)
@@ -953,11 +1352,9 @@ public class HostedUniversalis : BackgroundService, IUniversalis
                 }
             }
 
-            foreach (var itemId in refetch)
-            {
-                QueuePriceCheck(itemId, worldId, true);
-            }
+            StageRefetch(refetch, worldId);
         });
+        return true;
     }
 
     /// <summary>只在查價佇列上呼叫（<see cref="_worldNames"/> 不是執行緒安全的）。查不到名稱時回世界 id。</summary>
@@ -991,9 +1388,9 @@ public class HostedUniversalis : BackgroundService, IUniversalis
 
     /// <summary>
     /// 一次 aggregated 請求。回傳各道具這個世界的上傳時間（沒列＝null）與對方認不得的道具；
-    /// 失敗時 Times 為 null、Failure 為原因、Transient＝對方暫時性問題（同 <see cref="IsTransientStatus"/>）；取消時三者皆 null。
+    /// 失敗時 Times 為 null、Failure 為原因、Transient＝對方暫時性問題（同 <see cref="IsTransientStatus"/>）、RateLimited＝HTTP 429；取消時三者皆 null。
     /// </summary>
-    private async Task<(Dictionary<uint, long?>? Times, HashSet<uint>? Unsupported, string? Failure, bool Transient)> QueryAggregatedAsync(
+    private async Task<(Dictionary<uint, long?>? Times, HashSet<uint>? Unsupported, string? Failure, bool Transient, bool RateLimited)> QueryAggregatedAsync(
         IEnumerable<uint> itemIds, uint worldId, CancellationToken token)
     {
         var ids = itemIds.ToList();
@@ -1012,7 +1409,7 @@ public class HostedUniversalis : BackgroundService, IUniversalis
                 }
 
                 // 全部認不得時對方回 400；當成這批都不支援，本場不再先問它們。
-                return (null, new HashSet<uint>(ids), "HTTP 400", false);
+                return (null, new HashSet<uint>(ids), "HTTP 400", false, false);
             }
 
             if (!response.IsSuccessStatusCode)
@@ -1020,23 +1417,24 @@ public class HostedUniversalis : BackgroundService, IUniversalis
                 var transient = IsTransientStatus(response.StatusCode) || response.StatusCode == HttpStatusCode.TooManyRequests;
                 if (transient)
                 {
-                    ReportHubFailure(response.StatusCode);
+                    ReportHubFailure(response.StatusCode, RetryAfterSeconds(response));
                 }
 
-                return (null, null, $"HTTP {(int)response.StatusCode}", IsTransientStatus(response.StatusCode));
+                return (null, null, $"HTTP {(int)response.StatusCode}", IsTransientStatus(response.StatusCode),
+                    response.StatusCode == HttpStatusCode.TooManyRequests);
             }
 
             var value = await response.Content.ReadAsStringAsync(token);
             if (!LooksLikeJson(value))
             {
                 ReportHubFailure(response.StatusCode);
-                return (null, null, Snippet(value), true);
+                return (null, null, Snippet(value), true, false);
             }
 
             var parsed = JsonConvert.DeserializeObject<AggregatedUploadTimesResponse>(value);
             if (parsed?.results == null)
             {
-                return (null, null, "回應沒有 results", false);
+                return (null, null, "回應沒有 results", false, false);
             }
 
             if (_hub.Publish(worldId, ids.ToArray(), 200, value, fetchedAtMs))
@@ -1068,16 +1466,16 @@ public class HostedUniversalis : BackgroundService, IUniversalis
                 times[result.itemId] = time;
             }
 
-            return (times, parsed.failedItems is { Count: > 0 } failed ? new HashSet<uint>(failed) : null, null, false);
+            return (times, parsed.failedItems is { Count: > 0 } failed ? new HashSet<uint>(failed) : null, null, false, false);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
-            return (null, null, null, false);
+            return (null, null, null, false, false);
         }
         catch (OperationCanceledException)
         {
             ReportHubFailure(null);
-            return (null, null, "連線逾時", true);
+            return (null, null, "連線逾時", true, false);
         }
         catch (HttpRequestException ex) when (!IsResponseTooLarge(ex))
         {
@@ -1086,11 +1484,11 @@ public class HostedUniversalis : BackgroundService, IUniversalis
                 ReportHubFailure(ex.StatusCode);
             }
 
-            return (null, null, ex.GetType().Name + ": " + ex.Message, IsTransientStatus(ex.StatusCode));
+            return (null, null, ex.GetType().Name + ": " + ex.Message, IsTransientStatus(ex.StatusCode), false);
         }
         catch (Exception ex)
         {
-            return (null, null, ex.GetType().Name + ": " + ex.Message, false);
+            return (null, null, ex.GetType().Name + ": " + ex.Message, false, false);
         }
     }
 
@@ -1291,7 +1689,8 @@ public class HostedUniversalis : BackgroundService, IUniversalis
         // entriesWithin 讓時間窗對上使用者設定的天數,否則這個端點只給大約 7 天,
         // 把上限調到 7 天以上的人會拿到偏少的成交數。
         var withinSeconds = Math.Max(1, _hostedUniversalisConfiguration.SaleHistoryLimit) * 86400L;
-        var url = $"https://universalis.app/api/v2/history/{worldName}/{itemIdsString}"
+        // 世界用 id 不用名稱：與先問的 aggregated 一致，不依賴對方解析繁中世界名（兩種回應實測逐位元組相同）。
+        var url = $"https://universalis.app/api/v2/history/{worldId}/{itemIdsString}"
                   + $"?entriesWithin={withinSeconds}&entriesToReturn={HistoryEntriesToReturn}";
 
         try
@@ -1352,9 +1751,14 @@ public class HostedUniversalis : BackgroundService, IUniversalis
             RecordHistoryOutcome(true);
             return uploadTimes;
         }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        {
+            // HttpClient 自己逾時：照失敗記，不然逾時的批次從成敗統計裡消失。
+            ReportHistoryUnavailable(worldId, worldName, "連線逾時");
+        }
         catch (OperationCanceledException)
         {
-            // 關閉/登出,或 HttpClient 自己逾時。成交歷史不是必需品。
+            // 關閉/登出。成交歷史不是必需品。
         }
         catch (HttpRequestException ex) when (IsResponseTooLarge(ex))
         {
@@ -1513,20 +1917,6 @@ public class HostedUniversalis : BackgroundService, IUniversalis
         }
     }
 
-    private static async Task<bool> DelaySafelyAsync(TimeSpan delay, CancellationToken token)
-    {
-        try
-        {
-            await Task.Delay(delay, token);
-        }
-        catch (OperationCanceledException)
-        {
-            return false;
-        }
-
-        return !token.IsCancellationRequested;
-    }
-
 
     public async Task RetrieveMarketBoardPrices(IEnumerable<uint> itemIds, uint worldId, CancellationToken token,uint attempt = 0)
     {
@@ -1554,14 +1944,22 @@ public class HostedUniversalis : BackgroundService, IUniversalis
         // 退避中：不送請求，記下來等退避結束整批送（不逐批寫 log，免得洗版）。
         if (InWorldBackoff(worldId, DateTime.Now, out var backoffUntil))
         {
-            Defer(worldId, backoffUntil, itemIdList, null);
+            Defer(worldId, backoffUntil, itemIdList, null, null);
             ReleaseQueued(itemIdList.Count);
             return;
         }
 
         if (AllBackground(itemIdList, worldId) && InSharedPause(worldId, itemIdList.Count, out var sharedUntil))
         {
-            Defer(worldId, sharedUntil, itemIdList, null);
+            Defer(worldId, sharedUntil, itemIdList, null, null);
+            ReleaseQueued(itemIdList.Count);
+            return;
+        }
+
+        // 到期的 429 重試在暫停結束那一刻才排回，不會走進這裡。
+        if (InRateLimitPause(out var rateLimitUntil))
+        {
+            Defer(worldId, rateLimitUntil, itemIdList, null, null);
             ReleaseQueued(itemIdList.Count);
             return;
         }
@@ -1569,6 +1967,7 @@ public class HostedUniversalis : BackgroundService, IUniversalis
         if (attempt >= MaxRetries)
         {
             ReleaseQueued(itemIdList.Count);
+            Abandon(itemIdList, worldId, false);
             Logger.LogError(
                 "universalis 查價已重試 {MaxRetries} 次仍未成功,放棄這批 {Count} 筆道具(世界 id {WorldId})。",
                 MaxRetries, itemIdList.Count, worldId);
@@ -1582,6 +1981,7 @@ public class HostedUniversalis : BackgroundService, IUniversalis
             if (world == null)
             {
                 ReleaseQueued(itemIdList.Count);
+                Abandon(itemIdList, worldId, true);
                 return;
             }
 
@@ -1608,7 +2008,7 @@ public class HostedUniversalis : BackgroundService, IUniversalis
         //    一樣慢),而 listings 只影響回應大小、不影響耗時。
         //    成交歷史改由 MergeRecentHistoryAsync 打專用端點取得。
         string url =
-            $"https://universalis.app/api/v2/{worldName}/{itemIdsString}?listings=20&entries=0";
+            $"https://universalis.app/api/v2/{worldId}/{itemIdsString}?listings=20&entries=0";
         try
         {
             Interlocked.Increment(ref _requestsSent);
@@ -1622,14 +2022,8 @@ public class HostedUniversalis : BackgroundService, IUniversalis
                     itemIdList.Count);
                 TooManyRequests = true;
                 LastFailure = DateTime.Now;
-                ReportHubFailure(response.StatusCode);
-                if (!await DelaySafelyAsync(TimeSpan.FromMinutes(1), token))
-                {
-                    ReleaseQueued(itemIdList.Count);
-                    return;
-                }
-
-                await RetrieveMarketBoardPrices(itemIdList, worldId, token, attempt + 1);
+                ReportHubFailure(response.StatusCode, RetryAfterSeconds(response));
+                ScheduleRetry(itemIdList, worldId, attempt + 1, MarkRateLimited());
                 return;
             }
 
@@ -1649,6 +2043,7 @@ public class HostedUniversalis : BackgroundService, IUniversalis
                 }
 
                 ReleaseQueued(itemIdList.Count);
+                Abandon(itemIdList, worldId, true);
                 return;
             }
 
@@ -1657,8 +2052,8 @@ public class HostedUniversalis : BackgroundService, IUniversalis
                 // 🔴 這一段不能省:除了 429 與 404 以外的任何狀態碼(500/502/504/
                 //    520/524/400/403…)沒攔下來就會被當成正常回應,內容直接餵進 JSON 解析器。
                 var errorBody = await SafeReadBodyAsync(response, token);
-                await HandleFailedRequestAsync(itemIdList, worldId, worldName, response.StatusCode, errorBody,
-                    url.Length, token, attempt);
+                HandleFailedRequest(itemIdList, worldId, worldName, response.StatusCode, errorBody,
+                    url.Length, attempt);
                 return;
             }
 
@@ -1666,9 +2061,9 @@ public class HostedUniversalis : BackgroundService, IUniversalis
 
             if (!LooksLikeJson(value))
             {
-                // 狀態碼是 2xx 但內容不是 JSON:一樣當成對方那側的暫時性問題,不要餵解析器。
-                await HandleFailedRequestAsync(itemIdList, worldId, worldName, response.StatusCode, value,
-                    url.Length, token, attempt);
+                // 狀態碼是 2xx 但內容不是 JSON:當成對方那側的暫時性問題(不傳 2xx 狀態碼,否則被分到「請求形狀不對」),不要餵解析器。
+                HandleFailedRequest(itemIdList, worldId, worldName, null, value,
+                    url.Length, attempt, $"HTTP {(int)response.StatusCode} 但內容不是 JSON");
                 return;
             }
 
@@ -1681,6 +2076,7 @@ public class HostedUniversalis : BackgroundService, IUniversalis
                 {
                     ReportUnexpectedShape(worldName, itemIdList.Count, value);
                     ReleaseQueued(itemIdList.Count);
+                    Abandon(itemIdList, worldId, true);
                     return;
                 }
 
@@ -1693,10 +2089,18 @@ public class HostedUniversalis : BackgroundService, IUniversalis
                 {
                     ReportUnexpectedShape(worldName, itemIdList.Count, value);
                     ReleaseQueued(itemIdList.Count);
+                    Abandon(itemIdList, worldId, true);
                     return;
                 }
 
                 pricings = multiRequest.items.Select(c => c.Value).ToList();
+            }
+
+            // 回應裡缺席的道具（對方認不得）不會有 ItemPriceRetrieved。
+            if (pricings.Count < itemIdList.Count)
+            {
+                var returned = new HashSet<uint>(pricings.Select(p => p.itemID));
+                Abandon(itemIdList.Where(id => !returned.Contains(id)), worldId, true);
             }
 
             // 成交歷史是第二個請求。拿不到不影響價格,所以刻意放在算 MarketPricing
@@ -1709,6 +2113,7 @@ public class HostedUniversalis : BackgroundService, IUniversalis
             foreach (var item in pricings)
             {
                 var listing = MarketPricing.FromApi(item, worldId, windowDays, fetchedAt);
+                listing.HistoryUnavailable = historyUploadTimes == null;
                 RecordBaseline(item, worldId, historyUploadTimes, fetchedAt, windowDays);
                 _ = _framework.RunOnFrameworkThread(() =>
                     ItemPriceRetrieved?.Invoke(item.itemID, worldId, listing));
@@ -1729,8 +2134,8 @@ public class HostedUniversalis : BackgroundService, IUniversalis
             {
                 // token 沒被取消的 TaskCanceledException(OperationCanceledException 的子類)
                 // 就是 HttpClient 自己的逾時。當成暫時性錯誤處理。
-                await HandleFailedRequestAsync(itemIdList, worldId, worldName, null, ex.Message, url.Length,
-                    token, attempt);
+                HandleFailedRequest(itemIdList, worldId, worldName, null, ex.Message, url.Length,
+                    attempt);
             }
         }
         catch (HttpRequestException ex) when (IsResponseTooLarge(ex))
@@ -1739,12 +2144,13 @@ public class HostedUniversalis : BackgroundService, IUniversalis
             ReportResponseTooLarge("查價", worldName, itemIdList.Count);
             LastFailure = DateTime.Now;
             ReleaseQueued(itemIdList.Count);
+            Abandon(itemIdList, worldId, false);
         }
         catch (HttpRequestException ex)
         {
             // 斷網、DNS、TLS、連線被中斷。
-            await HandleFailedRequestAsync(itemIdList, worldId, worldName, ex.StatusCode, ex.Message, url.Length,
-                token, attempt);
+            HandleFailedRequest(itemIdList, worldId, worldName, ex.StatusCode, ex.Message, url.Length,
+                attempt);
         }
         catch (JsonReaderException ex)
         {
@@ -1755,6 +2161,7 @@ public class HostedUniversalis : BackgroundService, IUniversalis
                 worldName, itemIdList.Count);
             LastFailure = DateTime.Now;
             ReleaseQueued(itemIdList.Count);
+            Abandon(itemIdList, worldId, false);
         }
         catch (Exception ex)
         {
@@ -1763,6 +2170,7 @@ public class HostedUniversalis : BackgroundService, IUniversalis
                 worldName, itemIdList.Count);
             LastFailure = DateTime.Now;
             ReleaseQueued(itemIdList.Count);
+            Abandon(itemIdList, worldId, false);
         }
     }
 
@@ -1772,18 +2180,18 @@ public class HostedUniversalis : BackgroundService, IUniversalis
     ///   ③ 請求形狀不對(其餘 4xx)→ 寫一則帶狀態碼與回應內容的 Error,不重試。
     /// (① 沒有資料 = 404,在呼叫端就先處理掉了,不會走到這裡。)
     /// </summary>
-    private async Task HandleFailedRequestAsync(
+    private void HandleFailedRequest(
         List<uint> itemIdList,
         uint worldId,
         string worldName,
         HttpStatusCode? statusCode,
         string? body,
         int urlLength,
-        CancellationToken token,
-        uint attempt)
+        uint attempt,
+        string? statusTextOverride = null)
     {
         LastFailure = DateTime.Now;
-        var statusText = DescribeStatus(statusCode);
+        var statusText = statusTextOverride ?? DescribeStatus(statusCode);
 
         if (!IsTransientStatus(statusCode))
         {
@@ -1797,6 +2205,7 @@ public class HostedUniversalis : BackgroundService, IUniversalis
             }
 
             ReleaseQueued(itemIdList.Count);
+            Abandon(itemIdList, worldId, true);
             return;
         }
 
@@ -1821,20 +2230,14 @@ public class HostedUniversalis : BackgroundService, IUniversalis
         // 近期失敗夠多（交錯成功也算）：整個世界退避，這批記下來等退避結束再送。
         if (RecordWorldFailure(worldId, worldName, statusText, out var backoffUntil))
         {
-            Defer(worldId, backoffUntil, itemIdList, null);
+            Defer(worldId, backoffUntil, itemIdList, null, null);
             ReleaseQueued(itemIdList.Count);
             return;
         }
 
-        // 零星失敗：指數退避(30 / 60 / 120 秒,不再往上)後重試同一批，不拆小批。
+        // 零星失敗：指數退避(30 / 60 / 120 秒,不再往上)後重試同一批，不拆小批；等待不佔查價佇列。
         var backoffSeconds = 30 * (1 << (int)Math.Min(attempt, 2u));
-        if (!await DelaySafelyAsync(TimeSpan.FromSeconds(backoffSeconds), token))
-        {
-            ReleaseQueued(itemIdList.Count);
-            return;
-        }
-
-        await RetrieveMarketBoardPrices(itemIdList, worldId, token, attempt + 1);
+        ScheduleRetry(itemIdList, worldId, attempt + 1, DateTime.Now.AddSeconds(backoffSeconds));
     }
 
     private void ReportUnexpectedShape(string worldName, int count, string value)
@@ -1856,6 +2259,7 @@ public class HostedUniversalis : BackgroundService, IUniversalis
         var count = itemIds.Count;
         LastFailure = null;
         RecordWorldSuccess(worldId);
+        ReportHubSuccess(worldId);
 
         var uploadTimes = new Dictionary<uint, long?>(pricings.Count);
         foreach (var pricing in pricings)
@@ -2044,7 +2448,8 @@ public class HostedUniversalis : BackgroundService, IUniversalis
             + $"(回應沒有時間 {_tallyUploadMissing}、本次載入首次查到 {_tallyUploadNoBaseline});"
             + $"每批筆數 1-9:{b[0]}、10-24:{b[1]}、25-49:{b[2]}、50:{b[3]};"
             + $"自上次彙總以來送出請求 {Interlocked.Exchange(ref _requestsSent, 0)} 次(含失敗與成交紀錄)。"
-            + $"背景更新的上傳時間有 {_tallyUploadFromHistory} 筆從成交紀錄補上(已計入上面的沒變／有變／首次查到)。";
+            + $"背景更新的上傳時間有 {_tallyUploadFromHistory} 筆從成交紀錄補上(已計入上面的沒變／有變／首次查到)。"
+            + AbandonedSummary();
         _successTally.Clear();
         _tallyBackgroundItems = _tallyInterfaceItems = 0;
         _tallyBackgroundBatches = _tallyInterfaceBatches = _tallyMixedBatches = 0;
@@ -2052,6 +2457,15 @@ public class HostedUniversalis : BackgroundService, IUniversalis
         _tallyUploadFromHistory = 0;
         Array.Clear(b);
         return (summary, precheck, TakeBaselineMissSummary());
+    }
+
+    private string AbandonedSummary()
+    {
+        var noData = Interlocked.Exchange(ref _abandonedNoData, 0);
+        var transient = Interlocked.Exchange(ref _abandonedTransient, 0);
+        return noData + transient == 0
+            ? string.Empty
+            : $"放棄 {noData + transient} 件(確定沒資料 {noData}、暫時性 {transient};快取暫停重排一段時間再試)。";
     }
 
     private string? TakePrecheckSummary()
@@ -2063,6 +2477,7 @@ public class HostedUniversalis : BackgroundService, IUniversalis
         var failed = Interlocked.Exchange(ref _pcFailed, 0);
         var missing = Interlocked.Exchange(ref _pcMissing, 0);
         var window = Interlocked.Exchange(ref _pcWindow, 0);
+        var rateLimited = Interlocked.Exchange(ref _pcRateLimited, 0);
         var noBaseline = Interlocked.Exchange(ref _skipNoBaseline, 0);
         var mismatch = Interlocked.Exchange(ref _skipMismatch, 0);
         var stale = Interlocked.Exchange(ref _skipStale, 0);
@@ -2081,7 +2496,8 @@ public class HostedUniversalis : BackgroundService, IUniversalis
 
         return $"universalis 背景更新先問上傳時間(同一段時間;請求已計入上一行):先問 {batches} 批 {items} 件,"
                + $"沒變略過 {unchanged} 件、有變完整抓取 {changed} 件、退回完整抓取 {failed + missing + window} 件"
-               + $"(先問失敗 {failed}、回應沒有時間 {missing}{missingByWorld}、成交紀錄窗算不出 {window});"
+               + $"(先問失敗 {failed}、回應沒有時間 {missing}{missingByWorld}、成交紀錄窗算不出 {window})"
+               + (rateLimited > 0 ? $"、先問遇 429 延後一分鐘完整抓取 {rateLimited} 件;" : ";")
                + $"沒先問直接完整抓取 {skipped} 件(沒有基準 {noBaseline}、基準與快取不符 {mismatch}、基準過舊 {stale}、"
                + $"成交紀錄窗算不出 {skipWindow}、冷卻或額度不足 {throttled}、湊不滿 {MinPrecheckBatch} 件 {small}、"
                + $"本場先問過回應沒有時間 {noTime});"

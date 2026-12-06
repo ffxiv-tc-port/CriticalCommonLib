@@ -15,11 +15,15 @@ public sealed class MarketRefreshPlanner
 {
     public static readonly TimeSpan MaxLookahead = TimeSpan.FromHours(1);
     public static readonly TimeSpan MinSweepInterval = TimeSpan.FromMinutes(15);
+
+    /// <summary>排出後這麼久 LastUpdate 都沒變，就當作那次查價已經放棄、放回候選（排不排由快取那邊決定）。</summary>
+    public static readonly TimeSpan InFlightTimeout = TimeSpan.FromHours(2);
     public const int FullBatch = 50;
     public const int HalfBatch = FullBatch / 2;
 
     private readonly Dictionary<uint, DateTime> _lastSweep = new();
-    private readonly Dictionary<(uint ItemId, uint WorldId), DateTime> _inFlight = new();
+    private readonly Dictionary<(uint ItemId, uint WorldId), (DateTime LastUpdate, DateTime QueuedAt)> _inFlight = new();
+    private DateTime _lastPlanNow;
     private readonly HashSet<(uint ItemId, uint WorldId)> _neverQueue = new();
     private readonly HashSet<(uint ItemId, uint WorldId)> _inFlightSeen = new();
     private readonly List<(uint ItemId, uint WorldId)> _inFlightStale = new();
@@ -44,6 +48,7 @@ public sealed class MarketRefreshPlanner
         double maxAgeHours, List<(uint ItemId, uint WorldId, DateTime LastUpdate)> output)
     {
         var lookaheadHours = LookaheadFor(maxAgeHours).TotalHours;
+        _lastPlanNow = now;
         foreach (var list in _byWorld.Values)
         {
             list.Clear();
@@ -53,9 +58,9 @@ public sealed class MarketRefreshPlanner
         foreach (var (itemId, worldId, lastUpdate) in entries)
         {
             var key = (itemId, worldId);
-            if (_inFlight.TryGetValue(key, out var lastUpdateWhenQueued))
+            if (_inFlight.TryGetValue(key, out var queued))
             {
-                if (lastUpdate == lastUpdateWhenQueued)
+                if (lastUpdate == queued.LastUpdate && now - queued.QueuedAt < InFlightTimeout)
                 {
                     _inFlightSeen.Add(key);
                     continue;
@@ -130,10 +135,11 @@ public sealed class MarketRefreshPlanner
     /// <summary>
     /// 已排出（或對方說已在排）的條目，在它的 LastUpdate 變動前不再列入候選。
     /// 比「是否變動」而不比「是否晚於排入時間」：回應的 LastUpdate 可能早於這一輪的 now。
+    /// 排入時刻取最近一次 <see cref="Plan"/> 的 now；滿 <see cref="InFlightTimeout"/> 仍沒變就放回候選。
     /// </summary>
     public void MarkInFlight(uint itemId, uint worldId, DateTime lastUpdateWhenQueued)
     {
-        _inFlight[(itemId, worldId)] = lastUpdateWhenQueued;
+        _inFlight[(itemId, worldId)] = (lastUpdateWhenQueued, _lastPlanNow);
     }
 
     /// <summary>永遠不會被排的條目（不可交易），本場之後一律跳過。</summary>

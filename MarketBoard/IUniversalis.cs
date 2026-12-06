@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 
 namespace CriticalCommonLib.MarketBoard
 {
@@ -11,10 +12,17 @@ namespace CriticalCommonLib.MarketBoard
     /// </summary>
     public delegate void ItemPriceConfirmedDelegate(uint itemId, uint worldId, DateTime expectedLastUpdate, DateTime newLastUpdate, int saleCount);
 
+    /// <summary>
+    /// 一批查價放棄、這批不會再送 <see cref="ItemPriceRetrievedDelegate"/> 時送出。一律在框架執行緒上叫用。
+    /// <paramref name="noData"/>＝重試也不會變好（404、欄位形狀不對、回應缺席、請求本身不對）；否則是暫時性放棄（重試滿、回應過大、例外）。
+    /// </summary>
+    public delegate void ItemPriceAbandonedDelegate(IReadOnlyList<uint> itemIds, uint worldId, bool noData);
+
     public interface IUniversalis : IDisposable
     {
         event ItemPriceRetrievedDelegate? ItemPriceRetrieved;
         event ItemPriceConfirmedDelegate? ItemPriceConfirmed;
+        event ItemPriceAbandonedDelegate? ItemPriceAbandoned;
         int QueuedCount { get; }
         void SetSaleHistoryLimit(int limit);
         void QueuePriceCheck(uint itemId, uint worldId);
