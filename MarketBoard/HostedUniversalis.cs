@@ -98,6 +98,11 @@ public class HostedUniversalis : BackgroundService, IUniversalis
 
     private readonly PrecheckExclusions _precheckExcluded = new();
 
+    /// <summary>TCToolbox 共用的 Universalis 狀態；TCToolbox 不在時每個呼叫都是空操作。</summary>
+    private readonly TcUniversalisHubClient _hub;
+    private int _hubPublished, _sharedPauseDeferred;
+    private long _sharedPauseLoggedUntil;
+
     /// <summary>
     /// 一個世界這一波背景更新的暫存。先問的與不先問的放在一起，最後要完整抓取的合成一組送出：
     /// 分開送會把同一波拆成更多零頭批次，反而比改前多送請求。
@@ -229,6 +234,7 @@ public class HostedUniversalis : BackgroundService, IUniversalis
         _marketable = new MarketableItemFilter(id =>
             itemSheet.GetRowOrDefault(id) is { } row ? (row.IsUntradable, row.ItemSearchCategory.RowId) : null);
         Logger = logger;
+        _hub = TcUniversalisHubClient.Create(pluginInterface, "InventoryTools", msg => logger.LogInformation("{HubMessage}", msg));
         HttpClient = httpClient;
         httpClient.DefaultRequestHeaders.Add("User-Agent", $"AllaganTools/{_userAgent.PluginVersion}");
         if (httpClient.MaxResponseContentBufferSize > MaxResponseBytes)
@@ -373,6 +379,49 @@ public class HostedUniversalis : BackgroundService, IUniversalis
         var world = _worldSheet.GetRowOrDefault(worldId);
         return world == null ? worldId.ToString(CultureInfo.InvariantCulture) : world.Value.Name.ExtractText();
     }
+
+    /// <summary>
+    /// 查價佇列上呼叫，只給背景更新用：TCToolbox 回報 Universalis 不穩時回 true 並給出暫停結束時間（≤ 10 分鐘），
+    /// 呼叫端照「整個世界暫停」記下來、到期再送。介面觸發的查價不看它。
+    /// </summary>
+    private bool InSharedPause(uint worldId, int count, out DateTime until)
+    {
+        until = default;
+        var ms = _hub.PausedUntilMs();
+        if (ms == 0)
+        {
+            return false;
+        }
+
+        until = DateTimeOffset.FromUnixTimeMilliseconds(ms).LocalDateTime;
+        Interlocked.Add(ref _sharedPauseDeferred, count);
+        if (Interlocked.Exchange(ref _sharedPauseLoggedUntil, ms) != ms)
+        {
+            Logger.LogInformation(
+                "TCToolbox 回報 universalis 不穩,背景更新暫停到 {Until:HH:mm:ss}(世界「{WorldName}」這批 {Count} 件先記著,到時再送);介面上手動查價照常。",
+                until, WorldLabel(worldId), count);
+        }
+
+        return true;
+    }
+
+    private bool AllBackground(List<uint> itemIds, uint worldId)
+    {
+        foreach (var itemId in itemIds)
+        {
+            if (!_backgroundKeys.ContainsKey((itemId, worldId)))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private void ReportHubFailure(HttpStatusCode? statusCode)
+        => _hub.Report(statusCode == HttpStatusCode.TooManyRequests
+            ? TcUniversalisHubClient.OutcomeRateLimited
+            : TcUniversalisHubClient.OutcomeTransient, 0);
 
     /// <summary>查價佇列上呼叫。這個世界退避中時回 true 並給出結束時間。</summary>
     private bool InWorldBackoff(uint worldId, DateTime now, out DateTime until)
@@ -760,6 +809,12 @@ public class HostedUniversalis : BackgroundService, IUniversalis
                 return;
             }
 
+            if (InSharedPause(worldId, total, out var sharedUntil))
+            {
+                Defer(worldId, sharedUntil, group.Direct, items);
+                return;
+            }
+
             if (!_precheckBudget.CanAttempt
                 || (_precheckCooldownUntil.TryGetValue(worldId, out var until) && DateTime.Now < until))
             {
@@ -947,20 +1002,34 @@ public class HostedUniversalis : BackgroundService, IUniversalis
         {
             Interlocked.Increment(ref _requestsSent);
             using var response = await HttpClient.GetAsync(url, token);
+            var fetchedAtMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             if (response.StatusCode == HttpStatusCode.BadRequest)
             {
+                // TCToolbox 只採信單件的 400，多件的送了也不收。
+                if (ids.Count == 1 && _hub.Publish(worldId, ids.ToArray(), 400, null, fetchedAtMs))
+                {
+                    Interlocked.Increment(ref _hubPublished);
+                }
+
                 // 全部認不得時對方回 400；當成這批都不支援，本場不再先問它們。
                 return (null, new HashSet<uint>(ids), "HTTP 400", false);
             }
 
             if (!response.IsSuccessStatusCode)
             {
+                var transient = IsTransientStatus(response.StatusCode) || response.StatusCode == HttpStatusCode.TooManyRequests;
+                if (transient)
+                {
+                    ReportHubFailure(response.StatusCode);
+                }
+
                 return (null, null, $"HTTP {(int)response.StatusCode}", IsTransientStatus(response.StatusCode));
             }
 
             var value = await response.Content.ReadAsStringAsync(token);
             if (!LooksLikeJson(value))
             {
+                ReportHubFailure(response.StatusCode);
                 return (null, null, Snippet(value), true);
             }
 
@@ -968,6 +1037,11 @@ public class HostedUniversalis : BackgroundService, IUniversalis
             if (parsed?.results == null)
             {
                 return (null, null, "回應沒有 results", false);
+            }
+
+            if (_hub.Publish(worldId, ids.ToArray(), 200, value, fetchedAtMs))
+            {
+                Interlocked.Increment(ref _hubPublished);
             }
 
             var times = new Dictionary<uint, long?>(parsed.results.Count);
@@ -1002,10 +1076,16 @@ public class HostedUniversalis : BackgroundService, IUniversalis
         }
         catch (OperationCanceledException)
         {
+            ReportHubFailure(null);
             return (null, null, "連線逾時", true);
         }
         catch (HttpRequestException ex) when (!IsResponseTooLarge(ex))
         {
+            if (IsTransientStatus(ex.StatusCode))
+            {
+                ReportHubFailure(ex.StatusCode);
+            }
+
             return (null, null, ex.GetType().Name + ": " + ex.Message, IsTransientStatus(ex.StatusCode));
         }
         catch (Exception ex)
@@ -1479,6 +1559,13 @@ public class HostedUniversalis : BackgroundService, IUniversalis
             return;
         }
 
+        if (AllBackground(itemIdList, worldId) && InSharedPause(worldId, itemIdList.Count, out var sharedUntil))
+        {
+            Defer(worldId, sharedUntil, itemIdList, null);
+            ReleaseQueued(itemIdList.Count);
+            return;
+        }
+
         if (attempt >= MaxRetries)
         {
             ReleaseQueued(itemIdList.Count);
@@ -1535,6 +1622,7 @@ public class HostedUniversalis : BackgroundService, IUniversalis
                     itemIdList.Count);
                 TooManyRequests = true;
                 LastFailure = DateTime.Now;
+                ReportHubFailure(response.StatusCode);
                 if (!await DelaySafelyAsync(TimeSpan.FromMinutes(1), token))
                 {
                     ReleaseQueued(itemIdList.Count);
@@ -1712,6 +1800,7 @@ public class HostedUniversalis : BackgroundService, IUniversalis
             return;
         }
 
+        ReportHubFailure(statusCode);
         var streak = _worldFailureStreak.AddOrUpdate(worldId, 1, (_, previous) => previous + 1);
 
         // 第一次、以及每 10 次寫一則 Warning,中間的只寫 Debug ——
@@ -1983,7 +2072,9 @@ public class HostedUniversalis : BackgroundService, IUniversalis
         var noTime = Interlocked.Exchange(ref _skipNoTime, 0);
         var skipped = noBaseline + mismatch + stale + skipWindow + throttled + small + noTime;
         var missingByWorld = TakeMissingByWorld();
-        if (batches == 0 && skipped == 0)
+        var published = Interlocked.Exchange(ref _hubPublished, 0);
+        var sharedDeferred = Interlocked.Exchange(ref _sharedPauseDeferred, 0);
+        if (batches == 0 && skipped == 0 && published == 0 && sharedDeferred == 0)
         {
             return null;
         }
@@ -1995,7 +2086,8 @@ public class HostedUniversalis : BackgroundService, IUniversalis
                + $"成交紀錄窗算不出 {skipWindow}、冷卻或額度不足 {throttled}、湊不滿 {MinPrecheckBatch} 件 {small}、"
                + $"本場先問過回應沒有時間 {noTime});"
                + $"基準 {_baselines.Count} 筆、本場不再先問 {_precheckExcluded.Count} 件、額度 {_precheckBudget.Credit:0.0}"
-               + $"(回應沒有時間的先問成本還可免記 {_precheckBudget.FreeLearningLeft:0.0} 次)。";
+               + $"(回應沒有時間的先問成本還可免記 {_precheckBudget.FreeLearningLeft:0.0} 次);"
+               + $"先問回應發布到 TCToolbox {published} 批、因 TCToolbox 回報 universalis 不穩延後背景更新 {sharedDeferred} 件。";
     }
 
     /// <summary>取走 <see cref="_pcMissingByWorld"/>，格式「[依世界:「甲」3、「乙」1]」；沒有時回空字串。</summary>
