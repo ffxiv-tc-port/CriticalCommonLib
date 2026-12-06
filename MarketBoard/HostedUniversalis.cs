@@ -93,6 +93,7 @@ public class HostedUniversalis : BackgroundService, IUniversalis
     private const int MinPrecheckBatch = UniversalisBatchSizing.MaxBatchSize;
     private static readonly TimeSpan PrecheckFailureCooldown = TimeSpan.FromMinutes(30);
     private readonly ConcurrentDictionary<uint, DateTime> _precheckCooldownUntil = new();
+    private readonly PrecheckFailureStreak _precheckFailureStreak = new();
     private readonly ConcurrentDictionary<uint, byte> _precheckFailureLoggedWorlds = new();
 
     private readonly PrecheckExclusions _precheckExcluded = new();
@@ -740,7 +741,7 @@ public class HostedUniversalis : BackgroundService, IUniversalis
 
     /// <summary>
     /// 先問一批的上傳時間（一次 aggregated 請求）。沒變的只送 <see cref="ItemPriceConfirmed"/>；其餘連同不先問的合成一組完整抓取。
-    /// 失敗不重試：整組照完整抓取，這個世界冷卻 <see cref="PrecheckFailureCooldown"/>。
+    /// 失敗不重試：整組照完整抓取；同一世界連續失敗 <see cref="PrecheckFailureStreak.Threshold"/> 次才冷卻 <see cref="PrecheckFailureCooldown"/>。
     /// </summary>
     private async Task PrecheckUploadTimesAsync(PrecheckGroup group, uint worldId, CancellationToken token)
     {
@@ -778,7 +779,12 @@ public class HostedUniversalis : BackgroundService, IUniversalis
             if (times == null)
             {
                 _precheckBudget.RecordFailure();
-                _precheckCooldownUntil[worldId] = DateTime.Now + PrecheckFailureCooldown;
+                var cooling = _precheckFailureStreak.RecordFailure(worldId);
+                if (cooling)
+                {
+                    _precheckCooldownUntil[worldId] = DateTime.Now + PrecheckFailureCooldown;
+                }
+
                 Interlocked.Add(ref _pcFailed, items.Count);
                 var triggered = false;
                 if (transient)
@@ -793,11 +799,11 @@ public class HostedUniversalis : BackgroundService, IUniversalis
                     }
                 }
 
-                if (_precheckFailureLoggedWorlds.TryAdd(worldId, default))
+                if (cooling && _precheckFailureLoggedWorlds.TryAdd(worldId, default))
                 {
                     Logger.LogInformation(
-                        "universalis 先問上傳時間失敗(世界 id {WorldId},{Reason}),這批 {Count} 件照舊完整抓取;這個世界 {Minutes} 分鐘內不再先問。每個世界只提醒一次。",
-                        worldId, failure, items.Count, (int)PrecheckFailureCooldown.TotalMinutes);
+                        "universalis 先問上傳時間連續失敗 {Streak} 次(世界 id {WorldId},{Reason}),這批 {Count} 件照舊完整抓取;這個世界 {Minutes} 分鐘內不再先問。每個世界只提醒一次。",
+                        _precheckFailureStreak.Count(worldId), worldId, failure, items.Count, (int)PrecheckFailureCooldown.TotalMinutes);
                 }
 
                 if (triggered)
@@ -815,6 +821,7 @@ public class HostedUniversalis : BackgroundService, IUniversalis
             }
 
             RecordWorldSuccess(worldId);
+            _precheckFailureStreak.RecordSuccess(worldId);
 
             var now = DateTime.Now;
             var confirmed = new List<(uint ItemId, DateTime Expected, int SaleCount)>();
