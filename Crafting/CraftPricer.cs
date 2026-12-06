@@ -56,13 +56,10 @@ public class CraftPricer
         {
             this._marketCache.RequestCheck(craftItems.Select(c => c.ItemId).ToList(), worldIds, false);
         }
-        return worldIds.SelectMany(c =>
+        // 每件道具各世界的掛單只列一次（同一道具分好幾列也一樣）：掛單重複列出會被重複扣用，可買量被高估。
+        return craftItems.Select(c => c.ItemId).Distinct().SelectMany(itemId =>
         {
-            return craftItems.SelectMany(craftItem =>
-            {
-                return worldIds.SelectMany(d => this.GetItemPricing(craftItem.ItemId, d)).OrderBy(d => d.UnitPrice).ToList();
-            });
-
+            return worldIds.SelectMany(d => this.GetItemPricing(itemId, d)).OrderBy(d => d.UnitPrice).ToList();
         }).ToList();
     }
 
@@ -72,12 +69,9 @@ public class CraftPricer
         {
             this._marketCache.RequestCheck(itemIds, worldIds, false);
         }
-        return worldIds.SelectMany(c =>
+        return itemIds.SelectMany(itemId =>
         {
-            return itemIds.SelectMany(itemId =>
-            {
-                return worldIds.SelectMany(d => this.GetItemPricing(itemId, d)).OrderBy(d => d.UnitPrice).ToList();
-            });
+            return worldIds.SelectMany(d => this.GetItemPricing(itemId, d)).OrderBy(d => d.UnitPrice).ToList();
         }).ToList();
     }
     
