@@ -4,6 +4,7 @@ using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Numerics;
+using CriticalCommonLib.Helpers;
 using Dalamud.Hooking;
 using Dalamud.Plugin.Services;
 using Dalamud.Utility.Signatures;
@@ -32,7 +33,12 @@ namespace CriticalCommonLib.Services
             _clientState = clientState;
             _bNpcNameSheet = bNpcNameSheet;
             _territoryTypeSheet = territoryTypeSheet;
-            framework.RunOnFrameworkThread(() => { _gameInteropProvider.InitializeFromAttributes(this); });;
+            framework.RunOnFrameworkThread(() =>
+            {
+                var loadTimer = LoadTimer.Start();
+                _gameInteropProvider.InitializeFromAttributes(this);
+                _pluginLog.Information($"[LoadDiag] MobTracker 框架執行緒初始化（特徵碼＋hook）{loadTimer}");
+            });
         }
 
         private bool _enabled;
@@ -76,18 +82,27 @@ namespace CriticalCommonLib.Services
             }
         }
 
+        // 讀寫期間暫停 hook，結束後恢復呼叫前的狀態：開關只由設定同步決定，載入／匯出不會把關著的 hook 打開。
         public void SetEntries(List<MobSpawnPosition> spawnPositions)
         {
+            var wasEnabled = _enabled;
             Disable();
             positions = spawnPositions.GroupBy(c => c.TerritoryTypeId).ToDictionary(c => c.Key, c => c.GroupBy(d => d.BNpcNameId).ToDictionary(c => c.Key, c => c.ToList()));
-            Enable();
+            if (wasEnabled)
+            {
+                Enable();
+            }
         }
 
         public List<MobSpawnPosition> GetEntries()
         {
+            var wasEnabled = _enabled;
             Disable();
             var newPositions = positions.SelectMany(c => c.Value.SelectMany(d => d.Value.Select(e => e))).ToList();
-            Enable();
+            if (wasEnabled)
+            {
+                Enable();
+            }
             return newPositions;
         }
 
@@ -142,27 +157,57 @@ namespace CriticalCommonLib.Services
             GC.SuppressFinalize(this);
         }
 
+        // 這次載入沒讀進來的檔：第一次覆寫前先另存原檔，另存不成就不寫。
+        private string? _unreadPath;
+
+        /// <summary>先寫同目錄的 <c>.tmp</c>、落盤後才取代正式檔；任何一步失敗回 false，正式檔保持原內容。</summary>
         public bool SaveCsv(string filePath, List<MobSpawnPosition> positions)
         {
-            using var fileStream = new FileStream( filePath, FileMode.Create );
-            using( StreamWriter reader = new StreamWriter( fileStream ) )
+            var tempPath = filePath + ".tmp";
+            try
             {
-                try
+                if (_unreadPath == filePath)
                 {
-                    using var csvReader = new CSVFile.CSVWriter( reader );
-                    csvReader.WriteLine(MobSpawnPosition.GetHeaders());
-                    foreach( var position in positions )
+                    if (File.Exists(filePath))
                     {
-                        var linePosition = position.ToCsv( );
-                        csvReader.WriteLine(linePosition);
+                        var backup = $"{filePath}.bad-{DateTime.Now:yyyyMMdd-HHmmss-fff}";
+                        File.Copy(filePath, backup);
+                        _pluginLog.Information($"先前沒讀進來的怪物出現位置記錄已另存為 {Path.GetFileName(backup)}。");
                     }
 
-                    return true;
+                    _unreadPath = null;
                 }
-                catch( Exception )
+
+                using (var fileStream = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                using (var writer = new StreamWriter(fileStream))
+                using (var csvWriter = new CSVFile.CSVWriter(writer))
                 {
-                    return false;
+                    csvWriter.WriteLine(MobSpawnPosition.GetHeaders());
+                    foreach (var position in positions)
+                    {
+                        csvWriter.WriteLine(position.ToCsv());
+                    }
+
+                    writer.Flush();
+                    fileStream.Flush(true);
                 }
+
+                File.Move(tempPath, filePath, true);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _pluginLog.Error(ex, "怪物出現位置記錄存檔失敗，原本的檔案保持不變。");
+                try
+                {
+                    File.Delete(tempPath);
+                }
+                catch (Exception)
+                {
+                    // 刻意不處理：刪不掉的暫存檔下一次寫入會覆寫。
+                }
+
+                return false;
             }
         }
 
@@ -171,28 +216,24 @@ namespace CriticalCommonLib.Services
             success = false;
             if (File.Exists(filePath))
             {
-                using var fileStream = new FileStream(filePath, FileMode.Open);
-                using (StreamReader reader = new StreamReader(fileStream))
+                try
                 {
-                    try
+                    var csvReader = CSVFile.CSVReader.FromString(File.ReadAllText(filePath));
+                    var items = new List<MobSpawnPosition>();
+                    foreach (var line in csvReader.Lines())
                     {
-                        var csvReader = CSVFile.CSVReader.FromString(reader.ReadToEnd());
-                        var items = new List<MobSpawnPosition>();
-                        foreach (var line in csvReader.Lines())
-                        {
-                            MobSpawnPosition item = new MobSpawnPosition();
-                            item.FromCsv(line);
-                            items.Add(item);
-                        }
+                        MobSpawnPosition item = new MobSpawnPosition();
+                        item.FromCsv(line);
+                        items.Add(item);
+                    }
 
-                        success = true;
-                        return items;
-                    }
-                    catch (Exception)
-                    {
-                        success = false;
-                        return new List<MobSpawnPosition>();
-                    }
+                    success = true;
+                    return items;
+                }
+                catch (Exception ex)
+                {
+                    _unreadPath = filePath;
+                    _pluginLog.Error(ex, "怪物出現位置記錄讀取失敗，這次從空的開始；之後存檔前會先另存原檔，另存不成就不覆寫。");
                 }
             }
 
@@ -209,24 +250,10 @@ namespace CriticalCommonLib.Services
         {
             if(!_disposed && disposing)
             {
-                _pluginLog.Verbose("Disposing {type} ({this})", GetType().Name, this);
+                _pluginLog?.Verbose("Disposing {type} ({this})", GetType().Name, this);
                 _npcSpawnHook?.Dispose();
             }
             _disposed = true;
-        }
-
-        ~MobTracker()
-        {
-#if DEBUG
-            // In debug-builds, make sure that a warning is displayed when the Disposable object hasn't been
-            // disposed by the programmer.
-
-            if( _disposed == false )
-            {
-                _pluginLog.Error("There is a disposable object which hasn't been disposed before the finalizer call: " + (this.GetType ().Name));
-            }
-#endif
-            Dispose (true);
         }
     }
 }
