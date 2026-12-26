@@ -23,10 +23,18 @@ namespace CriticalCommonLib.Services
         private IEnumerable<InventoryItem> _allItems;
         private ICharacterMonitor _characterMonitor;
         private Dictionary<ulong, Inventory> _inventories;
+        // 計數兩份輪替重用、永不交出去：只有背景那一輪寫 _spareCounts，換手與讀 _currentCounts 都在 _countsLock 內。
+        // 對外的 CharacterItemCounts／ItemCounts 是有人讀才抄的快照，抄出去後永不再改。
+        private readonly object _countsLock = new();
+        private Dictionary<(uint, ItemFlags, ulong), int> _currentCounts = new();
+        private Dictionary<(uint, ItemFlags, ulong), int> _spareCounts = new();
+        private int _countsVersion;
         private Dictionary<(uint, ItemFlags, ulong), int> _characterItemCounts = new();
+        private int _characterItemCountsVersion;
         private Dictionary<(uint, ItemFlags), int> _itemCounts = new();
+        private Dictionary<(uint, ItemFlags, ulong), int>? _itemCountsSource;
         private int _modelVersion;
-        private Dictionary<(uint, ItemFlags, ulong), int>? _lastRoundCounts;
+        private bool _roundCountsValid;
         private int _lastRoundCountsVersion;
         private Dictionary<InventoryType, bool> _loadedInventories;
         private Queue<DateTime> _scheduledUpdates = new ();
@@ -77,8 +85,47 @@ namespace CriticalCommonLib.Services
 
         public IEnumerable<InventoryItem> AllItems => _allItems;
 
-        public Dictionary<(uint, ItemFlags, ulong), int> CharacterItemCounts => _characterItemCounts;
-        public Dictionary<(uint, ItemFlags), int> ItemCounts => _itemCounts;
+        public Dictionary<(uint, ItemFlags, ulong), int> CharacterItemCounts
+        {
+            get
+            {
+                lock (_countsLock) return CharacterItemCountsLocked();
+            }
+        }
+
+        public Dictionary<(uint, ItemFlags), int> ItemCounts
+        {
+            get
+            {
+                lock (_countsLock)
+                {
+                    var source = CharacterItemCountsLocked();
+                    if (!ReferenceEquals(source, _itemCountsSource))
+                    {
+                        // 由各角色的筆數加總而不是逐格再算一次：各鍵第一次出現的順序與總和都相同。
+                        var itemCounts = new Dictionary<(uint, ItemFlags), int>(_itemCounts.Count);
+                        foreach (var kv in source)
+                        {
+                            CollectionsMarshal.GetValueRefOrAddDefault(itemCounts, (kv.Key.Item1, kv.Key.Item2), out _) += kv.Value;
+                        }
+                        _itemCounts = itemCounts;
+                        _itemCountsSource = source;
+                    }
+                    return _itemCounts;
+                }
+            }
+        }
+
+        private Dictionary<(uint, ItemFlags, ulong), int> CharacterItemCountsLocked()
+        {
+            if (_characterItemCountsVersion != _countsVersion)
+            {
+                // 來源只有插入、沒有刪除 ⇒ 複製建構子保留列舉順序。
+                _characterItemCounts = new Dictionary<(uint, ItemFlags, ulong), int>(_currentCounts);
+                _characterItemCountsVersion = _countsVersion;
+            }
+            return _characterItemCounts;
+        }
 
         public event InventoryChangedDelegate? OnInventoryChanged;
 
@@ -182,29 +229,34 @@ namespace CriticalCommonLib.Services
             Interlocked.Increment(ref _modelVersion);
         }
 
+        /// <summary>外部呼叫用：數進一份新字典再換上，不碰背景那一輪正在用的 <c>_spareCounts</c>。</summary>
         public void GenerateItemCounts()
         {
-            var characterItemCounts = CountCharacterItems();
-            // 由各角色的筆數加總而不是逐格再算一次：各鍵第一次出現的順序與總和都相同。
-            var itemCounts = new Dictionary<(uint, ItemFlags), int>(_itemCounts.Count);
-            foreach (var kv in characterItemCounts)
+            var counts = new Dictionary<(uint, ItemFlags, ulong), int>(_currentCounts.Count);
+            CountCharacterItems(counts);
+            lock (_countsLock)
             {
-                CollectionsMarshal.GetValueRefOrAddDefault(itemCounts, (kv.Key.Item1, kv.Key.Item2), out _) += kv.Value;
+                _currentCounts = counts;
+                _countsVersion++;
             }
-            _characterItemCounts = characterItemCounts;
-            _itemCounts = itemCounts;
         }
 
-        /// <summary>只重算並交出 <see cref="CharacterItemCounts"/>；<see cref="ItemCounts"/> 不動。</summary>
+        /// <summary>只給背景那一輪呼叫（同一時間最多一輪）：數進 <c>_spareCounts</c> 後與 <c>_currentCounts</c> 換手。</summary>
         private void GenerateCharacterItemCounts()
         {
-            _characterItemCounts = CountCharacterItems();
+            var counts = _spareCounts;
+            counts.Clear();
+            CountCharacterItems(counts);
+            lock (_countsLock)
+            {
+                _spareCounts = _currentCounts;
+                _currentCounts = counts;
+                _countsVersion++;
+            }
         }
 
-        private Dictionary<(uint, ItemFlags, ulong), int> CountCharacterItems()
+        private void CountCharacterItems(Dictionary<(uint, ItemFlags, ulong), int> characterItemCounts)
         {
-            // 已交出去的字典消費端可能還拿著，永遠不再改 ⇒ 每次都 new；容量取上一份的筆數只為了省掉擴容。
-            var characterItemCounts = new Dictionary<(uint, ItemFlags, ulong), int>(_characterItemCounts.Count);
             foreach (var inventory in _inventories)
             {
                 // 與 GetAllInventories() 同樣的袋子、同樣的順序，只是不另建清單。
@@ -219,7 +271,6 @@ namespace CriticalCommonLib.Services
                     }
                 }
             }
-            return characterItemCounts;
         }
         private ItemChangesItem ConvertHashedItem((uint, ItemFlags, ulong) itemHash, int quantity)
         {
@@ -412,19 +463,16 @@ namespace CriticalCommonLib.Services
 
 
             // 開頭只需要改動前的各角色筆數當比對基準；兩輪之間沒有別人改過模型就沿用上一輪結尾那份。
-            // 先取走再算：這輪中途擲例外時模型可能已改一半，下一輪不得沿用。
-            var lastCounts = _lastRoundCounts;
-            _lastRoundCounts = null;
-            Dictionary<(uint, ItemFlags, ulong), int> oldItemCounts;
-            if (lastCounts != null && _lastRoundCountsVersion == Volatile.Read(ref _modelVersion))
-            {
-                oldItemCounts = lastCounts;
-            }
-            else
+            // 先作廢再算：這輪中途擲例外時模型可能已改一半，下一輪不得沿用。
+            var reuse = _roundCountsValid && _lastRoundCountsVersion == Volatile.Read(ref _modelVersion);
+            _roundCountsValid = false;
+            if (!reuse)
             {
                 GenerateCharacterItemCounts();
-                oldItemCounts = _characterItemCounts;
             }
+            // 結尾那次重算把它換成 _spareCounts，到下一輪開頭才會被清掉重寫。
+            Dictionary<(uint, ItemFlags, ulong), int> oldItemCounts;
+            lock (_countsLock) oldItemCounts = _currentCounts;
 
             if (!_inventories.ContainsKey(characterId))
             {
@@ -448,10 +496,11 @@ namespace CriticalCommonLib.Services
 
             // 版本要在計數「之前」讀：計數途中有人改模型，版本就對不上、下一輪重算。
             var version = Volatile.Read(ref _modelVersion);
-            GenerateItemCounts();
-            var newItemCounts = _characterItemCounts;
+            GenerateCharacterItemCounts();
+            Dictionary<(uint, ItemFlags, ulong), int> newItemCounts;
+            lock (_countsLock) newItemCounts = _currentCounts;
             _lastRoundCountsVersion = version;
-            _lastRoundCounts = newItemCounts;
+            _roundCountsValid = true;
             var itemChanges = CompareItemCounts(oldItemCounts, newItemCounts);
             GenerateAllItems();
             if (Volatile.Read(ref _disposed)) return;
